@@ -277,6 +277,8 @@ impl MonitorState {
     }
 
     /// Marks the monitor disconnected and logs a transition if previously connected.
+    /// Intentionally preserves `shutdown_deadline` if an auto-shutdown countdown is already
+    /// running so the user continues to see the countdown banner and Cancel button.
     pub fn apply_disconnect(&mut self, reason: impl Into<String>, now: DateTime<Local>) {
         let reason = reason.into();
         let was_connected = self.connected;
@@ -471,5 +473,37 @@ mod tests {
         assert_eq!(state.ups_state, UpsState::Disconnected);
         assert_eq!(state.events.len(), 2);
         assert!(state.events.back().unwrap().message.contains("Disconnected"));
+    }
+
+    #[test]
+    fn disconnect_preserves_active_shutdown_deadline() {
+        let mut state = MonitorState::new("COM3");
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 21, 0, 0).unwrap();
+        state.set_auto_shutdown(true, t0);
+
+        let low_batt =
+            parse_q1_response("(000.0 000.0 218.0 025 50.0 11.5 32.0 10001001\r").unwrap();
+        state.apply_reading(low_batt, t0);
+        let triggered = state.apply_reading(low_batt, t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS));
+        assert!(triggered.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
+        let deadline = state.shutdown_deadline.expect("shutdown deadline must be active");
+
+        state.apply_disconnect("timeout waiting for UPS response", t0 + Duration::seconds(15));
+
+        assert_eq!(state.ups_state, UpsState::Disconnected);
+        assert_eq!(state.shutdown_deadline, Some(deadline));
+        assert_eq!(
+            state.shutdown_remaining_secs(t0 + Duration::seconds(15)),
+            Some(SHUTDOWN_COUNTDOWN_SECS - (15 - SHUTDOWN_DEBOUNCE_SECS))
+        );
+
+        let cancelled = state.cancel_shutdown_manual(t0 + Duration::seconds(16));
+        assert_eq!(
+            cancelled,
+            vec![SafetyAction::CancelShutdown {
+                user_cancelled: true
+            }]
+        );
+        assert!(state.shutdown_deadline.is_none());
     }
 }

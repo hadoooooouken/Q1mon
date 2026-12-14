@@ -13,6 +13,7 @@ use crate::tray::{NotifyKind, TrayHandle};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SERIAL_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_CONSECUTIVE_ERRORS: u8 = 3;
 
 /// Commands sent from the UI or tray menu to the background poller thread.
 #[derive(Debug, Clone)]
@@ -62,65 +63,71 @@ pub fn spawn_poller(
         .expect("failed to spawn poller thread");
 }
 
+struct PollerCtx<'a> {
+    state: &'a Arc<Mutex<MonitorState>>,
+    tray: &'a TrayHandle,
+    ctx: &'a egui::Context,
+    mock: bool,
+}
+
 fn handle_command(
     cmd: PollerCommand,
     active_port_name: &mut String,
     port_handle: &mut Option<Box<dyn SerialPort>>,
-    state: &Arc<Mutex<MonitorState>>,
-    tray: &TrayHandle,
-    ctx: &egui::Context,
-    mock: bool,
+    consecutive_errors: &mut u8,
+    pctx: &PollerCtx<'_>,
 ) {
     match cmd {
         PollerCommand::SetPort(new_port) => {
             if new_port != *active_port_name {
                 *active_port_name = new_port.clone();
                 *port_handle = None;
+                *consecutive_errors = 0;
                 let auto_enabled = {
-                    let mut guard = state.lock().expect("state lock poisoned");
+                    let mut guard = pctx.state.lock().expect("state lock poisoned");
                     guard.set_port(new_port.clone(), Local::now());
                     guard.available_ports = list_available_ports();
                     guard.auto_shutdown_enabled
                 };
-                if !mock {
+                if !pctx.mock {
                     AppSettings {
                         port: new_port,
                         auto_shutdown_enabled: auto_enabled,
                     }
                     .save();
                 }
-                ctx.request_repaint();
+                pctx.ctx.request_repaint();
             }
         }
         PollerCommand::RefreshPorts => {
             let ports = list_available_ports();
-            if let Ok(mut guard) = state.lock() {
+            if let Ok(mut guard) = pctx.state.lock() {
                 guard.available_ports = ports;
             }
-            ctx.request_repaint();
+            pctx.ctx.request_repaint();
         }
         PollerCommand::SetAutoShutdown(enabled) => {
             let (actions, port_name) = {
-                let mut guard = state.lock().expect("state lock poisoned");
+                let mut guard = pctx.state.lock().expect("state lock poisoned");
                 let actions = guard.set_auto_shutdown(enabled, Local::now());
                 (actions, guard.port_name.clone())
             };
-            tray.set_auto_shutdown_checked(enabled);
+            pctx.tray.set_auto_shutdown_checked(enabled);
             AppSettings {
                 port: port_name,
                 auto_shutdown_enabled: enabled,
             }
             .save();
-            execute_safety_actions(&actions, tray, mock);
-            ctx.request_repaint();
+            execute_safety_actions(&actions, pctx.tray, pctx.mock);
+            pctx.ctx.request_repaint();
         }
         PollerCommand::CancelShutdown => {
             let actions = {
-                let mut guard = state.lock().expect("state lock poisoned");
+                let mut guard = pctx.state.lock().expect("state lock poisoned");
                 guard.cancel_shutdown_manual(Local::now())
             };
-            execute_safety_actions(&actions, tray, mock);
-            ctx.request_repaint();
+            execute_safety_actions(&actions, pctx.tray, pctx.mock);
+            pctx.ctx.request_repaint();
         }
     }
 }
@@ -139,11 +146,24 @@ fn run_serial_loop(
     ctx.request_repaint();
 
     let mut port: Option<Box<dyn SerialPort>> = None;
+    let mut consecutive_errors: u8 = 0;
     let mut last_port_scan = Instant::now();
+    let pctx = PollerCtx {
+        state: &state,
+        tray: &tray,
+        ctx: &ctx,
+        mock: false,
+    };
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
-            handle_command(cmd, &mut active_port_name, &mut port, &state, &tray, &ctx, false);
+            handle_command(
+                cmd,
+                &mut active_port_name,
+                &mut port,
+                &mut consecutive_errors,
+                &pctx,
+            );
         }
 
         if last_port_scan.elapsed() >= Duration::from_secs(5) {
@@ -163,6 +183,7 @@ fn run_serial_loop(
                     if let Ok(mut guard) = state.lock() {
                         guard.set_nominal_battery_voltage(nominal);
                     }
+                    consecutive_errors = 0;
                     port = Some(opened);
                 }
                 Err(err) => {
@@ -178,6 +199,7 @@ fn run_serial_loop(
         if let Some(serial) = port.as_mut() {
             match query_q1(serial.as_mut()) {
                 Ok(reading) => {
+                    consecutive_errors = 0;
                     let (actions, tip) = {
                         let mut guard = state.lock().expect("state lock poisoned");
                         let actions = guard.apply_reading(reading, Local::now());
@@ -194,11 +216,15 @@ fn run_serial_loop(
                     execute_safety_actions(&actions, &tray, false);
                 }
                 Err(err) => {
-                    port = None;
-                    if let Ok(mut guard) = state.lock() {
-                        guard.apply_disconnect(err, Local::now());
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
+                        consecutive_errors = 0;
+                        port = None;
+                        if let Ok(mut guard) = state.lock() {
+                            guard.apply_disconnect(err, Local::now());
+                        }
+                        tray.set_tooltip("Q1mon · Disconnected");
                     }
-                    tray.set_tooltip("Q1mon · Disconnected");
                 }
             }
             ctx.request_repaint();
@@ -208,7 +234,13 @@ fn run_serial_loop(
         if elapsed < POLL_INTERVAL {
             let remaining = POLL_INTERVAL - elapsed;
             if let Ok(cmd) = rx.recv_timeout(remaining) {
-                handle_command(cmd, &mut active_port_name, &mut port, &state, &tray, &ctx, false);
+                handle_command(
+                    cmd,
+                    &mut active_port_name,
+                    &mut port,
+                    &mut consecutive_errors,
+                    &pctx,
+                );
             }
         }
     }
@@ -353,7 +385,14 @@ fn run_mock_loop(
 ) {
     let mut tick: u64 = 0;
     let mut dummy_port: Option<Box<dyn SerialPort>> = None;
+    let mut dummy_errors: u8 = 0;
     let mut active_port_name = "MOCK".to_string();
+    let pctx = PollerCtx {
+        state: &state,
+        tray: &tray,
+        ctx: &ctx,
+        mock: true,
+    };
 
     {
         let mut guard = state.lock().expect("state lock poisoned");
@@ -388,7 +427,13 @@ fn run_mock_loop(
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
-            handle_command(cmd, &mut active_port_name, &mut dummy_port, &state, &tray, &ctx, true);
+            handle_command(
+                cmd,
+                &mut active_port_name,
+                &mut dummy_port,
+                &mut dummy_errors,
+                &pctx,
+            );
         }
 
         let phase = (tick as f32) * 0.2;
@@ -488,7 +533,13 @@ fn run_mock_loop(
 
         tick = tick.wrapping_add(1);
         if let Ok(cmd) = rx.recv_timeout(POLL_INTERVAL) {
-            handle_command(cmd, &mut active_port_name, &mut dummy_port, &state, &tray, &ctx, true);
+            handle_command(
+                cmd,
+                &mut active_port_name,
+                &mut dummy_port,
+                &mut dummy_errors,
+                &pctx,
+            );
         }
     }
 }
