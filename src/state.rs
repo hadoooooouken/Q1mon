@@ -310,7 +310,6 @@ impl MonitorState {
 
         self.connected = false;
         self.ups_state = UpsState::Disconnected;
-        self.nominal_battery_voltage = None;
         self.battery_pack_voltage = None;
         self.outage_since = None;
         self.critical_since = None;
@@ -585,5 +584,30 @@ mod tests {
             parse_q1_response("(000.0 000.0 220.0 025 50.0 45.0 32.0 10001001\r").unwrap();
         state_48v.apply_reading(sag_48v, t0 + Duration::seconds(6));
         assert_eq!(state_48v.nominal_battery_voltage, Some(48.0));
+    }
+
+    #[test]
+    fn disconnect_preserves_nominal_voltage_while_set_port_resets_it() {
+        let mut state = MonitorState::new("COM4");
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 21, 0, 0).unwrap();
+
+        let online_48v =
+            parse_q1_response("(220.0 220.0 220.0 020 50.0 54.0 30.0 00001001\r").unwrap();
+        state.apply_reading(online_48v, t0);
+        assert_eq!(state.nominal_battery_voltage, Some(48.0));
+
+        // Brief disconnect during discharge at 45.0V must keep 48V nominal instead of re-inferring 36V
+        state.apply_disconnect("timeout", t0 + Duration::seconds(3));
+        assert_eq!(state.nominal_battery_voltage, Some(48.0));
+
+        let sag_48v =
+            parse_q1_response("(000.0 000.0 220.0 025 50.0 45.0 32.0 10001001\r").unwrap();
+        state.apply_reading(sag_48v, t0 + Duration::seconds(6));
+        assert_eq!(state.nominal_battery_voltage, Some(48.0));
+        assert!(state.battery_percent < 100);
+
+        // Switching to a different COM port must reset nominal_battery_voltage
+        state.set_port("COM5".to_string(), t0 + Duration::seconds(9));
+        assert_eq!(state.nominal_battery_voltage, None);
     }
 }

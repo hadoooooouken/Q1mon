@@ -201,11 +201,15 @@ fn run_serial_loop(
                 Ok(reading) => {
                     consecutive_errors = 0;
                     if !rating_resolved {
-                        let nominal = query_rating(serial.as_mut())
-                            .or_else(|| query_rating(serial.as_mut()))
-                            .or_else(|| infer_nominal_pack_voltage(reading.battery_voltage));
+                        let queried = query_rating(serial.as_mut())
+                            .or_else(|| query_rating(serial.as_mut()));
                         if let Ok(mut guard) = state.lock() {
-                            guard.set_nominal_battery_voltage(nominal);
+                            if let Some(nominal) = queried {
+                                guard.set_nominal_battery_voltage(Some(nominal));
+                            } else if guard.nominal_battery_voltage.is_none() {
+                                let inferred = infer_nominal_pack_voltage(reading.battery_voltage);
+                                guard.set_nominal_battery_voltage(inferred);
+                            }
                         }
                         rating_resolved = true;
                     }
@@ -405,6 +409,7 @@ fn query_rating(port: &mut dyn SerialPort) -> Option<f32> {
     parse_f_rating_response(&text)
         .ok()
         .map(|r| r.battery_nominal_voltage)
+        .filter(|&v| v.is_finite() && (6.0..=240.0).contains(&v))
 }
 
 fn query_q1(port: &mut dyn SerialPort) -> Result<Q1Reading, String> {
