@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use chrono::Local;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Margin, Painter, Pos2,
     Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, WindowLevel,
@@ -8,7 +9,8 @@ use eframe::egui::{
 
 use crate::poller::PollerCommand;
 use crate::protocol::UpsState;
-use crate::state::{MonitorState, VoltageSample};
+use crate::state::{AUTO_SHUTDOWN_THRESHOLD_PCT, MonitorState, VoltageSample};
+use crate::tray::TrayHandle;
 
 // OLED Dark Palette (from ui_concept/tokens.json)
 const BG_BLACK: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
@@ -31,7 +33,7 @@ const ACCENT_DISCONNECTED: Color32 = Color32::from_rgb(0x52, 0x52, 0x5B);
 
 pub const FULL_WIDTH: f32 = 380.0;
 pub const FULL_HEIGHT: f32 = 560.0;
-pub const FULL_DRAWER_HEIGHT: f32 = 760.0;
+pub const FULL_DRAWER_HEIGHT: f32 = 752.0;
 pub const MINI_WIDTH: f32 = 248.0;
 pub const MINI_HEIGHT: f32 = 56.0;
 
@@ -55,6 +57,8 @@ struct UiSnapshot {
     frequency_hz: Option<f32>,
     temperature_c: Option<f32>,
     last_error: Option<String>,
+    auto_shutdown_enabled: bool,
+    shutdown_remaining_secs: Option<i64>,
     voltage_history: Vec<VoltageSample>,
     events: Vec<crate::state::EventEntry>,
 }
@@ -62,29 +66,44 @@ struct UiSnapshot {
 pub struct UpsMonitorApp {
     state: Arc<Mutex<MonitorState>>,
     cmd_tx: mpsc::Sender<PollerCommand>,
+    tray: TrayHandle,
     hero_style: HeroStyle,
     mini_mode: bool,
     drawer_open: bool,
     port_menu_open: bool,
     style_configured: bool,
+    was_minimized: bool,
+}
+
+impl Drop for UpsMonitorApp {
+    fn drop(&mut self) {
+        self.tray.shutdown_tray();
+    }
 }
 
 impl UpsMonitorApp {
-    pub fn new(state: Arc<Mutex<MonitorState>>, cmd_tx: mpsc::Sender<PollerCommand>) -> Self {
+    pub fn new(
+        state: Arc<Mutex<MonitorState>>,
+        cmd_tx: mpsc::Sender<PollerCommand>,
+        tray: TrayHandle,
+    ) -> Self {
         Self {
             state,
             cmd_tx,
+            tray,
             hero_style: HeroStyle::Ring,
             mini_mode: false,
             drawer_open: false,
             port_menu_open: false,
             style_configured: false,
+            was_minimized: false,
         }
     }
 
     fn snapshot(&self) -> UiSnapshot {
         let guard = self.state.lock().expect("state lock poisoned");
         let latest = guard.latest;
+        let now = Local::now();
         UiSnapshot {
             port_name: guard.port_name.clone(),
             available_ports: guard.available_ports.clone(),
@@ -98,6 +117,8 @@ impl UpsMonitorApp {
             frequency_hz: latest.map(|r| r.frequency_hz),
             temperature_c: latest.map(|r| r.temperature_c),
             last_error: guard.last_error.clone(),
+            auto_shutdown_enabled: guard.auto_shutdown_enabled,
+            shutdown_remaining_secs: guard.shutdown_remaining_secs(now),
             voltage_history: guard.voltage_history.iter().cloned().collect(),
             events: guard.events.iter().cloned().collect(),
         }
@@ -185,7 +206,25 @@ impl eframe::App for UpsMonitorApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.configure_oled_style(&ctx);
+
+        // Closing via window 'X' or minimizing via '_' hides cleanly into the System Tray.
+        // Only "Exit" from the tray context menu actually terminates the monitor.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.tray.should_exit() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+
+        let is_minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
+        if is_minimized && !self.was_minimized {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        self.was_minimized = is_minimized;
+
         let snap = self.snapshot();
+
+        if snap.shutdown_remaining_secs.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
 
         // Only animate continuously during states with breathing/pulsing glow to keep idle CPU near 0%.
         let pulse = match snap.ups_state {
@@ -216,9 +255,14 @@ impl eframe::App for UpsMonitorApp {
                 self.render_top_bar(ui, &ctx, &snap);
 
                 let available_h = ui.available_height();
-                let drawer_reserve = if self.drawer_open { 242.0 } else { 42.0 };
+                let banner_h = if snap.shutdown_remaining_secs.is_some() {
+                    34.0
+                } else {
+                    0.0
+                };
+                let drawer_reserve = if self.drawer_open { 234.0 } else { 42.0 };
                 let grid_h = 148.0;
-                let hero_h = (available_h - grid_h - drawer_reserve - 2.0).max(180.0);
+                let hero_h = (available_h - grid_h - drawer_reserve - banner_h - 2.0).max(180.0);
 
                 // Hero area (~60% of main view)
                 ui.allocate_ui_with_layout(
@@ -228,6 +272,10 @@ impl eframe::App for UpsMonitorApp {
                         self.render_hero(ui, &snap, accent, pulse);
                     },
                 );
+
+                if let Some(secs) = snap.shutdown_remaining_secs {
+                    self.render_shutdown_banner(ui, secs);
+                }
 
                 paint_hairline_h(ui);
 
@@ -611,7 +659,98 @@ impl UpsMonitorApp {
                 render_voltage_plot(ui, &snap.voltage_history);
                 ui.add_space(8.0);
                 render_event_log(ui, &snap.events);
+                ui.add_space(6.0);
+
+                let sep_rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(sep_rect.left(), sep_rect.center().y),
+                        Pos2::new(sep_rect.right(), sep_rect.center().y),
+                    ],
+                    Stroke::new(1.0, HAIRLINE),
+                );
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Auto-shutdown <= {AUTO_SHUTDOWN_THRESHOLD_PCT}% (30s)"
+                        ))
+                        .size(11.5)
+                        .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let enabled = snap.auto_shutdown_enabled;
+                        let lbl = if enabled { "ON" } else { "OFF" };
+                        let btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(lbl)
+                                    .size(11.0)
+                                    .color(if enabled {
+                                        ACCENT_CHARGING
+                                    } else {
+                                        TEXT_MUTED
+                                    })
+                                    .monospace(),
+                            )
+                            .fill(if enabled {
+                                Color32::from_rgba_unmultiplied(0x10, 0xB9, 0x81, 24)
+                            } else {
+                                BG_BLACK
+                            })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if enabled { ACCENT_CHARGING } else { HAIRLINE },
+                            ))
+                            .corner_radius(CornerRadius::same(255)),
+                        );
+                        if btn.clicked() {
+                            let _ = self
+                                .cmd_tx
+                                .send(PollerCommand::SetAutoShutdown(!enabled));
+                        }
+                    });
+                });
             });
+    }
+
+    fn render_shutdown_banner(&self, ui: &mut Ui, secs: i64) {
+        let banner_rect = ui.allocate_space(Vec2::new(ui.available_width(), 34.0)).1;
+        ui.painter().rect_filled(
+            banner_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 34),
+        );
+        ui.painter().line_segment(
+            [
+                Pos2::new(banner_rect.left(), banner_rect.top()),
+                Pos2::new(banner_rect.right(), banner_rect.top()),
+            ],
+            Stroke::new(1.0, ACCENT_CRITICAL),
+        );
+
+        let mut bar_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(banner_rect.shrink2(Vec2::new(16.0, 4.0)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        bar_ui.label(
+            RichText::new(format!("Shutting down in {secs}s"))
+                .size(12.0)
+                .color(ACCENT_CRITICAL)
+                .monospace(),
+        );
+        bar_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let cancel_btn = ui.add(
+                egui::Button::new(RichText::new("Cancel").size(11.0).color(TEXT_PRIMARY))
+                    .fill(Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 70))
+                    .stroke(Stroke::new(1.0, ACCENT_CRITICAL))
+                    .corner_radius(CornerRadius::same(4)),
+            );
+            if cancel_btn.clicked() {
+                let _ = self.cmd_tx.send(PollerCommand::CancelShutdown);
+            }
+        });
     }
 
     fn render_mini_mode(
@@ -1248,7 +1387,7 @@ fn render_voltage_plot(ui: &mut Ui, samples: &[VoltageSample]) {
 }
 
 fn render_event_log(ui: &mut Ui, events: &[crate::state::EventEntry]) {
-    let max_h = ui.available_height().max(48.0);
+    let max_h = (ui.available_height() - 36.0).max(24.0);
     ScrollArea::vertical()
         .max_height(max_h)
         .auto_shrink([false, true])

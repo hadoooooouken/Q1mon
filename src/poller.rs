@@ -1,3 +1,4 @@
+use std::process::Command;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -5,19 +6,21 @@ use chrono::Local;
 use eframe::egui;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
-use crate::protocol::{
-    Q1Reading, UpsStatusFlags, parse_f_rating_response, parse_q1_response,
-};
-use crate::state::MonitorState;
+use crate::protocol::{Q1Reading, UpsStatusFlags, parse_f_rating_response, parse_q1_response};
+use crate::settings::AppSettings;
+use crate::state::{MonitorState, SafetyAction};
+use crate::tray::{NotifyKind, TrayHandle};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SERIAL_TIMEOUT: Duration = Duration::from_millis(750);
 
-/// Commands sent from the UI to the background poller thread.
+/// Commands sent from the UI or tray menu to the background poller thread.
 #[derive(Debug, Clone)]
 pub enum PollerCommand {
     SetPort(String),
     RefreshPorts,
+    SetAutoShutdown(bool),
+    CancelShutdown,
 }
 
 /// Enumerates serial ports on the machine, sorted naturally (COM3 before COM10).
@@ -42,27 +45,91 @@ pub fn list_available_ports() -> Vec<String> {
 /// Spawns the background serial polling thread (or mock generator when `mock` is true).
 pub fn spawn_poller(
     state: Arc<Mutex<MonitorState>>,
+    rx: mpsc::Receiver<PollerCommand>,
     ctx: egui::Context,
+    tray: TrayHandle,
     mock: bool,
-) -> mpsc::Sender<PollerCommand> {
-    let (tx, rx) = mpsc::channel();
+) {
     std::thread::Builder::new()
         .name("q1mon-poller".to_string())
         .spawn(move || {
             if mock {
-                run_mock_loop(state, rx, ctx);
+                run_mock_loop(state, rx, ctx, tray);
             } else {
-                run_serial_loop(state, rx, ctx);
+                run_serial_loop(state, rx, ctx, tray);
             }
         })
         .expect("failed to spawn poller thread");
-    tx
+}
+
+fn handle_command(
+    cmd: PollerCommand,
+    active_port_name: &mut String,
+    port_handle: &mut Option<Box<dyn SerialPort>>,
+    state: &Arc<Mutex<MonitorState>>,
+    tray: &TrayHandle,
+    ctx: &egui::Context,
+    mock: bool,
+) {
+    match cmd {
+        PollerCommand::SetPort(new_port) => {
+            if new_port != *active_port_name {
+                *active_port_name = new_port.clone();
+                *port_handle = None;
+                let auto_enabled = {
+                    let mut guard = state.lock().expect("state lock poisoned");
+                    guard.set_port(new_port.clone(), Local::now());
+                    guard.available_ports = list_available_ports();
+                    guard.auto_shutdown_enabled
+                };
+                if !mock {
+                    AppSettings {
+                        port: new_port,
+                        auto_shutdown_enabled: auto_enabled,
+                    }
+                    .save();
+                }
+                ctx.request_repaint();
+            }
+        }
+        PollerCommand::RefreshPorts => {
+            let ports = list_available_ports();
+            if let Ok(mut guard) = state.lock() {
+                guard.available_ports = ports;
+            }
+            ctx.request_repaint();
+        }
+        PollerCommand::SetAutoShutdown(enabled) => {
+            let (actions, port_name) = {
+                let mut guard = state.lock().expect("state lock poisoned");
+                let actions = guard.set_auto_shutdown(enabled, Local::now());
+                (actions, guard.port_name.clone())
+            };
+            tray.set_auto_shutdown_checked(enabled);
+            AppSettings {
+                port: port_name,
+                auto_shutdown_enabled: enabled,
+            }
+            .save();
+            execute_safety_actions(&actions, tray, mock);
+            ctx.request_repaint();
+        }
+        PollerCommand::CancelShutdown => {
+            let actions = {
+                let mut guard = state.lock().expect("state lock poisoned");
+                guard.cancel_shutdown_manual(Local::now())
+            };
+            execute_safety_actions(&actions, tray, mock);
+            ctx.request_repaint();
+        }
+    }
 }
 
 fn run_serial_loop(
     state: Arc<Mutex<MonitorState>>,
     rx: mpsc::Receiver<PollerCommand>,
     ctx: egui::Context,
+    tray: TrayHandle,
 ) {
     let mut active_port_name = {
         let mut guard = state.lock().expect("state lock poisoned");
@@ -76,24 +143,7 @@ fn run_serial_loop(
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                PollerCommand::SetPort(new_port) => {
-                    if new_port != active_port_name {
-                        active_port_name = new_port.clone();
-                        port = None;
-                        let mut guard = state.lock().expect("state lock poisoned");
-                        guard.set_port(new_port, Local::now());
-                        guard.available_ports = list_available_ports();
-                        ctx.request_repaint();
-                    }
-                }
-                PollerCommand::RefreshPorts => {
-                    let ports = list_available_ports();
-                    let mut guard = state.lock().expect("state lock poisoned");
-                    guard.available_ports = ports;
-                    ctx.request_repaint();
-                }
-            }
+            handle_command(cmd, &mut active_port_name, &mut port, &state, &tray, &ctx, false);
         }
 
         if last_port_scan.elapsed() >= Duration::from_secs(5) {
@@ -119,6 +169,7 @@ fn run_serial_loop(
                     if let Ok(mut guard) = state.lock() {
                         guard.apply_disconnect(err, Local::now());
                     }
+                    tray.set_tooltip("Q1mon · Disconnected");
                     ctx.request_repaint();
                 }
             }
@@ -127,15 +178,27 @@ fn run_serial_loop(
         if let Some(serial) = port.as_mut() {
             match query_q1(serial.as_mut()) {
                 Ok(reading) => {
-                    if let Ok(mut guard) = state.lock() {
-                        guard.apply_reading(reading, Local::now());
-                    }
+                    let (actions, tip) = {
+                        let mut guard = state.lock().expect("state lock poisoned");
+                        let actions = guard.apply_reading(reading, Local::now());
+                        let pack_v = guard.battery_pack_voltage.unwrap_or(0.0);
+                        let tip = format!(
+                            "Q1mon · {} ({}%, {:.1} V)",
+                            guard.ups_state.label(),
+                            guard.battery_percent,
+                            pack_v
+                        );
+                        (actions, tip)
+                    };
+                    tray.set_tooltip(&tip);
+                    execute_safety_actions(&actions, &tray, false);
                 }
                 Err(err) => {
                     port = None;
                     if let Ok(mut guard) = state.lock() {
                         guard.apply_disconnect(err, Local::now());
                     }
+                    tray.set_tooltip("Q1mon · Disconnected");
                 }
             }
             ctx.request_repaint();
@@ -145,26 +208,82 @@ fn run_serial_loop(
         if elapsed < POLL_INTERVAL {
             let remaining = POLL_INTERVAL - elapsed;
             if let Ok(cmd) = rx.recv_timeout(remaining) {
-                match cmd {
-                    PollerCommand::SetPort(new_port) if new_port != active_port_name => {
-                        active_port_name = new_port.clone();
-                        port = None;
-                        if let Ok(mut guard) = state.lock() {
-                            guard.set_port(new_port, Local::now());
-                            guard.available_ports = list_available_ports();
-                        }
-                        ctx.request_repaint();
-                    }
-                    PollerCommand::RefreshPorts | PollerCommand::SetPort(_) => {
-                        if let Ok(mut guard) = state.lock() {
-                            guard.available_ports = list_available_ports();
-                        }
-                        ctx.request_repaint();
-                    }
-                }
+                handle_command(cmd, &mut active_port_name, &mut port, &state, &tray, &ctx, false);
             }
         }
     }
+}
+
+fn execute_safety_actions(actions: &[SafetyAction], tray: &TrayHandle, mock: bool) {
+    for action in actions {
+        match action {
+            SafetyAction::NotifyOutage { pct, pack_v } => {
+                tray.notify(
+                    "Q1mon — On Battery",
+                    &format!("Utility power lost ({pct}%, {pack_v:.1} V)"),
+                    NotifyKind::Warning,
+                );
+            }
+            SafetyAction::NotifyRestored { pct, pack_v } => {
+                tray.notify(
+                    "Q1mon — Power Restored",
+                    &format!("AC power restored ({pct}%, {pack_v:.1} V)"),
+                    NotifyKind::Info,
+                );
+            }
+            SafetyAction::NotifyCritical { pct, pack_v } => {
+                tray.notify(
+                    "Q1mon — Battery Critical",
+                    &format!("Battery at {pct}% ({pack_v:.1} V). Save your work."),
+                    NotifyKind::Error,
+                );
+            }
+            SafetyAction::TriggerShutdown { pct, pack_v } => {
+                if !mock {
+                    spawn_shutdown_cmd(&[
+                        "/s",
+                        "/t",
+                        "30",
+                        "/c",
+                        "Q1mon: UPS battery critical (<= 25%). Shutting down in 30s.",
+                    ]);
+                }
+                let prefix = if mock { "[MOCK] " } else { "" };
+                tray.notify(
+                    "Q1mon — Auto-Shutdown in 30s",
+                    &format!(
+                        "{prefix}Critical battery ({pct}%, {pack_v:.1} V). Click Cancel in Q1mon to abort."
+                    ),
+                    NotifyKind::Error,
+                );
+            }
+            SafetyAction::CancelShutdown { user_cancelled } => {
+                if !mock {
+                    spawn_shutdown_cmd(&["/a"]);
+                }
+                let msg = if *user_cancelled {
+                    "Auto-shutdown cancelled by user."
+                } else {
+                    "Utility power restored. Auto-shutdown aborted."
+                };
+                tray.notify("Q1mon — Shutdown Cancelled", msg, NotifyKind::Info);
+            }
+        }
+    }
+}
+
+fn spawn_shutdown_cmd(args: &[&str]) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("shutdown")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    let _ = (Command::new("echo"), args);
 }
 
 fn open_q1_port(port_name: &str) -> Result<Box<dyn SerialPort>, String> {
@@ -230,21 +349,23 @@ fn run_mock_loop(
     state: Arc<Mutex<MonitorState>>,
     rx: mpsc::Receiver<PollerCommand>,
     ctx: egui::Context,
+    tray: TrayHandle,
 ) {
     let mut tick: u64 = 0;
+    let mut dummy_port: Option<Box<dyn SerialPort>> = None;
+    let mut active_port_name = "MOCK".to_string();
 
     {
         let mut guard = state.lock().expect("state lock poisoned");
         guard.available_ports = vec!["COM3".to_string(), "MOCK".to_string()];
         guard.set_nominal_battery_voltage(Some(12.0));
-        // Seed a realistic recent voltage history curve so the 24h drawer is immediately legible.
         let now = Local::now();
         for i in (1..=60).rev() {
             let phase = (i as f32) * 0.25;
             let inv = 220.0 + phase.sin() * 2.2;
             let outv = inv - 0.4;
             let sample_time = now - chrono::Duration::seconds(i * 15);
-            guard.apply_reading(
+            let _ = guard.apply_reading(
                 Q1Reading {
                     input_voltage: inv,
                     fault_voltage: inv,
@@ -267,15 +388,11 @@ fn run_mock_loop(
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
-            if let PollerCommand::SetPort(p) = cmd
-                && let Ok(mut guard) = state.lock()
-            {
-                guard.set_port(p, Local::now());
-            }
+            handle_command(cmd, &mut active_port_name, &mut dummy_port, &state, &tray, &ctx, true);
         }
 
         let phase = (tick as f32) * 0.2;
-        let cycle = tick % 40;
+        let cycle = tick % 46;
         let reading = match cycle {
             0..=11 => Q1Reading {
                 input_voltage: 220.4 + phase.sin() * 1.1,
@@ -306,13 +423,13 @@ fn run_mock_loop(
                     ..UpsStatusFlags::default()
                 },
             },
-            20..=27 => Q1Reading {
+            20..=26 => Q1Reading {
                 input_voltage: 0.0,
                 fault_voltage: 0.0,
                 output_voltage: 219.2,
                 load_percent: 24,
                 frequency_hz: 50.0,
-                battery_voltage: 12.6 - ((cycle - 20) as f32) * 0.14,
+                battery_voltage: 12.6 - ((cycle - 20) as f32) * 0.12,
                 temperature_c: 34.0,
                 status: UpsStatusFlags {
                     utility_fail: true,
@@ -321,7 +438,7 @@ fn run_mock_loop(
                     ..UpsStatusFlags::default()
                 },
             },
-            28..=32 => Q1Reading {
+            27..=40 => Q1Reading {
                 input_voltage: 0.0,
                 fault_voltage: 0.0,
                 output_voltage: 216.0,
@@ -353,19 +470,25 @@ fn run_mock_loop(
             },
         };
 
-        if let Ok(mut guard) = state.lock() {
-            guard.apply_reading(reading, Local::now());
-        }
+        let (actions, tip) = {
+            let mut guard = state.lock().expect("state lock poisoned");
+            let actions = guard.apply_reading(reading, Local::now());
+            let pack_v = guard.battery_pack_voltage.unwrap_or(0.0);
+            let tip = format!(
+                "Q1mon [MOCK] · {} ({}%, {:.1} V)",
+                guard.ups_state.label(),
+                guard.battery_percent,
+                pack_v
+            );
+            (actions, tip)
+        };
+        tray.set_tooltip(&tip);
+        execute_safety_actions(&actions, &tray, true);
         ctx.request_repaint();
 
         tick = tick.wrapping_add(1);
-        match rx.recv_timeout(POLL_INTERVAL) {
-            Ok(PollerCommand::SetPort(p)) => {
-                if let Ok(mut guard) = state.lock() {
-                    guard.set_port(p, Local::now());
-                }
-            }
-            Ok(PollerCommand::RefreshPorts) | Err(_) => {}
+        if let Ok(cmd) = rx.recv_timeout(POLL_INTERVAL) {
+            handle_command(cmd, &mut active_port_name, &mut dummy_port, &state, &tray, &ctx, true);
         }
     }
 }

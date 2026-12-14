@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Duration, Local};
 
 use crate::protocol::{
     Q1Reading, UpsState, battery_voltage_to_percent, classify_ups_state, pack_battery_voltage,
@@ -10,6 +10,21 @@ const HISTORY_WINDOW_SECS: i64 = 24 * 60 * 60;
 const SAMPLE_INTERVAL_SECS: i64 = 5;
 const MAX_HISTORY_SAMPLES: usize = 17_500;
 const MAX_EVENTS: usize = 500;
+
+pub const OUTAGE_NOTIFY_DEBOUNCE_SECS: i64 = 3;
+pub const SHUTDOWN_DEBOUNCE_SECS: i64 = 12;
+pub const SHUTDOWN_COUNTDOWN_SECS: i64 = 30;
+pub const AUTO_SHUTDOWN_THRESHOLD_PCT: u8 = 25;
+
+/// Side-effect actions emitted by [`MonitorState`] for the poller/tray agent to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SafetyAction {
+    NotifyOutage { pct: u8, pack_v: f32 },
+    NotifyRestored { pct: u8, pack_v: f32 },
+    NotifyCritical { pct: u8, pack_v: f32 },
+    TriggerShutdown { pct: u8, pack_v: f32 },
+    CancelShutdown { user_cancelled: bool },
+}
 
 /// Single voltage telemetry point for the 24h Input/Output chart.
 #[derive(Debug, Clone)]
@@ -39,10 +54,17 @@ pub struct MonitorState {
     pub battery_pack_voltage: Option<f32>,
     pub battery_percent: u8,
     pub last_error: Option<String>,
+    pub auto_shutdown_enabled: bool,
+    pub shutdown_deadline: Option<DateTime<Local>>,
     pub voltage_history: VecDeque<VoltageSample>,
     pub events: VecDeque<EventEntry>,
     has_ever_connected: bool,
     last_low_battery_alert: bool,
+    outage_since: Option<DateTime<Local>>,
+    outage_notified: bool,
+    critical_since: Option<DateTime<Local>>,
+    critical_notified: bool,
+    shutdown_triggered_this_outage: bool,
 }
 
 impl MonitorState {
@@ -57,16 +79,53 @@ impl MonitorState {
             battery_pack_voltage: None,
             battery_percent: 0,
             last_error: None,
+            auto_shutdown_enabled: false,
+            shutdown_deadline: None,
             voltage_history: VecDeque::with_capacity(1024),
             events: VecDeque::with_capacity(64),
             has_ever_connected: false,
             last_low_battery_alert: false,
+            outage_since: None,
+            outage_notified: false,
+            critical_since: None,
+            critical_notified: false,
+            shutdown_triggered_this_outage: false,
         }
     }
 
     /// Stores the nominal battery pack voltage discovered via `F\r` on connect.
     pub fn set_nominal_battery_voltage(&mut self, nominal: Option<f32>) {
         self.nominal_battery_voltage = nominal;
+    }
+
+    /// Enables or disables automatic shutdown, cancelling any active countdown when turned off.
+    pub fn set_auto_shutdown(&mut self, enabled: bool, now: DateTime<Local>) -> Vec<SafetyAction> {
+        self.auto_shutdown_enabled = enabled;
+        if !enabled {
+            return self.cancel_shutdown_manual(now);
+        }
+        Vec::new()
+    }
+
+    /// Cancels an active auto-shutdown countdown manually.
+    pub fn cancel_shutdown_manual(&mut self, now: DateTime<Local>) -> Vec<SafetyAction> {
+        if self.shutdown_deadline.take().is_some() {
+            self.push_event(
+                now,
+                self.ups_state,
+                "Auto-shutdown cancelled by user".to_string(),
+            );
+            return vec![SafetyAction::CancelShutdown {
+                user_cancelled: true,
+            }];
+        }
+        Vec::new()
+    }
+
+    /// Remaining seconds of an active auto-shutdown countdown, if any.
+    pub fn shutdown_remaining_secs(&self, now: DateTime<Local>) -> Option<i64> {
+        self.shutdown_deadline
+            .map(|deadline| (deadline - now).num_seconds().max(0))
     }
 
     /// Updates port name when the user selects another COM port from the top bar.
@@ -80,12 +139,19 @@ impl MonitorState {
         self.latest = None;
         self.nominal_battery_voltage = None;
         self.battery_pack_voltage = None;
+        self.outage_since = None;
+        self.critical_since = None;
         self.last_error = Some(format!("Switching to {port_name}..."));
-        self.push_event(now, UpsState::Disconnected, format!("Switched port to {port_name}"));
+        self.push_event(
+            now,
+            UpsState::Disconnected,
+            format!("Switched port to {port_name}"),
+        );
     }
 
-    /// Applies a fresh `Q1` reading, records 24h voltage samples, and logs state transitions.
-    pub fn apply_reading(&mut self, reading: Q1Reading, now: DateTime<Local>) {
+    /// Applies a fresh `Q1` reading, records 24h voltage samples, logs state transitions,
+    /// and evaluates debounced notification & auto-shutdown safety actions.
+    pub fn apply_reading(&mut self, reading: Q1Reading, now: DateTime<Local>) -> Vec<SafetyAction> {
         let pack_v = pack_battery_voltage(reading.battery_voltage, self.nominal_battery_voltage);
         let pct = battery_voltage_to_percent(reading.battery_voltage, self.nominal_battery_voltage);
         let next_state = classify_ups_state(&reading, pct, self.nominal_battery_voltage);
@@ -111,7 +177,10 @@ impl MonitorState {
             self.push_event(now, next_state, msg);
         } else if prev_state != next_state {
             let msg = match (prev_state, next_state) {
-                (UpsState::OnBattery | UpsState::Critical | UpsState::Avr, UpsState::Online | UpsState::Charging) => {
+                (
+                    UpsState::OnBattery | UpsState::Critical | UpsState::Avr,
+                    UpsState::Online | UpsState::Charging,
+                ) => {
                     format!("{prev_state} → {next_state} (Restored)")
                 }
                 (_, UpsState::Critical) => {
@@ -131,6 +200,80 @@ impl MonitorState {
         }
 
         self.last_low_battery_alert = pct <= 20 || reading.status.battery_low;
+
+        self.evaluate_safety(reading, pct, pack_v, now)
+    }
+
+    fn evaluate_safety(
+        &mut self,
+        reading: Q1Reading,
+        pct: u8,
+        pack_v: f32,
+        now: DateTime<Local>,
+    ) -> Vec<SafetyAction> {
+        let mut actions = Vec::new();
+
+        if reading.status.utility_fail {
+            let outage_start = *self.outage_since.get_or_insert(now);
+            if !self.outage_notified
+                && (now - outage_start).num_seconds() >= OUTAGE_NOTIFY_DEBOUNCE_SECS
+            {
+                self.outage_notified = true;
+                actions.push(SafetyAction::NotifyOutage { pct, pack_v });
+            }
+
+            let is_low_or_critical =
+                pct <= AUTO_SHUTDOWN_THRESHOLD_PCT || reading.status.battery_low;
+            if is_low_or_critical {
+                let crit_start = *self.critical_since.get_or_insert(now);
+                if (now - crit_start).num_seconds() >= SHUTDOWN_DEBOUNCE_SECS {
+                    if self.auto_shutdown_enabled {
+                        if self.shutdown_deadline.is_none() && !self.shutdown_triggered_this_outage
+                        {
+                            self.shutdown_deadline =
+                                Some(now + Duration::seconds(SHUTDOWN_COUNTDOWN_SECS));
+                            self.shutdown_triggered_this_outage = true;
+                            self.push_event(
+                                now,
+                                self.ups_state,
+                                format!(
+                                    "Auto-shutdown scheduled ({SHUTDOWN_COUNTDOWN_SECS}s, {pct}%)"
+                                ),
+                            );
+                            actions.push(SafetyAction::TriggerShutdown { pct, pack_v });
+                        }
+                    } else if !self.critical_notified {
+                        self.critical_notified = true;
+                        actions.push(SafetyAction::NotifyCritical { pct, pack_v });
+                    }
+                }
+            } else {
+                self.critical_since = None;
+            }
+        } else {
+            self.outage_since = None;
+            self.critical_since = None;
+            self.critical_notified = false;
+            self.shutdown_triggered_this_outage = false;
+
+            if self.shutdown_deadline.take().is_some() {
+                self.push_event(
+                    now,
+                    self.ups_state,
+                    "Auto-shutdown cancelled (Power restored)".to_string(),
+                );
+                actions.push(SafetyAction::CancelShutdown {
+                    user_cancelled: false,
+                });
+            }
+
+            if self.outage_notified {
+                self.outage_notified = false;
+                actions.push(SafetyAction::NotifyRestored { pct, pack_v });
+            }
+        }
+
+        actions
     }
 
     /// Marks the monitor disconnected and logs a transition if previously connected.
@@ -143,6 +286,8 @@ impl MonitorState {
         self.ups_state = UpsState::Disconnected;
         self.nominal_battery_voltage = None;
         self.battery_pack_voltage = None;
+        self.outage_since = None;
+        self.critical_since = None;
         self.last_error = Some(reason.clone());
 
         if was_connected {
@@ -154,12 +299,18 @@ impl MonitorState {
         }
     }
 
-    fn record_voltage_sample(&mut self, input_voltage: f32, output_voltage: f32, now: DateTime<Local>) {
+    fn record_voltage_sample(
+        &mut self,
+        input_voltage: f32,
+        output_voltage: f32,
+        now: DateTime<Local>,
+    ) {
         let should_push = match self.voltage_history.back() {
             None => true,
             Some(last) => {
                 let dt = (now.timestamp() - last.timestamp.timestamp()).abs();
-                let dv = (input_voltage - last.input_voltage).abs()
+                let dv = (input_voltage - last.input_voltage)
+                    .abs()
                     .max((output_voltage - last.output_voltage).abs());
                 dt >= SAMPLE_INTERVAL_SECS || dv >= 1.5
             }
@@ -175,7 +326,9 @@ impl MonitorState {
 
         let cutoff = now.timestamp() - HISTORY_WINDOW_SECS;
         while let Some(front) = self.voltage_history.front() {
-            if front.timestamp.timestamp() < cutoff || self.voltage_history.len() > MAX_HISTORY_SAMPLES {
+            if front.timestamp.timestamp() < cutoff
+                || self.voltage_history.len() > MAX_HISTORY_SAMPLES
+            {
                 self.voltage_history.pop_front();
             } else {
                 break;
@@ -213,19 +366,83 @@ mod tests {
         assert_eq!(state.events.len(), 1);
         assert!(state.events[0].message.contains("Connected"));
 
-        let on_batt = parse_q1_response("(000.0 000.0 219.0 022 50.0 12.2 31.0 10001001\r").unwrap();
-        state.apply_reading(on_batt, t0 + chrono::Duration::seconds(6));
+        let on_batt =
+            parse_q1_response("(000.0 000.0 219.0 022 50.0 12.2 31.0 10001001\r").unwrap();
+        state.apply_reading(on_batt, t0 + Duration::seconds(6));
         assert_eq!(state.ups_state, UpsState::OnBattery);
         assert_eq!(state.events.back().unwrap().message, "Online → On Battery");
 
-        let critical = parse_q1_response("(000.0 000.0 215.0 022 50.0 11.4 33.0 11001001\r").unwrap();
-        state.apply_reading(critical, t0 + chrono::Duration::seconds(12));
+        let critical =
+            parse_q1_response("(000.0 000.0 215.0 022 50.0 11.4 33.0 11001001\r").unwrap();
+        state.apply_reading(critical, t0 + Duration::seconds(12));
         assert_eq!(state.ups_state, UpsState::Critical);
         assert!(state.events.back().unwrap().message.contains("Critical"));
 
-        state.apply_reading(online, t0 + chrono::Duration::seconds(18));
+        state.apply_reading(online, t0 + Duration::seconds(18));
         assert_eq!(state.ups_state, UpsState::Online);
         assert!(state.events.back().unwrap().message.contains("Restored"));
+    }
+
+    #[test]
+    fn debounces_short_flickers_and_notifies_real_outages() {
+        let mut state = MonitorState::new("COM3");
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 21, 0, 0).unwrap();
+        let online = parse_q1_response("(220.1 220.1 219.7 016 50.0 13.5 30.0 00001001\r").unwrap();
+        let on_batt =
+            parse_q1_response("(000.0 000.0 219.0 022 50.0 12.4 31.0 10001001\r").unwrap();
+
+        // Short 2s flicker should NOT emit outage or restored notifications
+        assert!(state.apply_reading(online, t0).is_empty());
+        assert!(state.apply_reading(on_batt, t0 + Duration::seconds(1)).is_empty());
+        assert!(state.apply_reading(on_batt, t0 + Duration::seconds(2)).is_empty());
+        assert!(state.apply_reading(online, t0 + Duration::seconds(3)).is_empty());
+
+        // Real outage >= 3s emits NotifyOutage once, then NotifyRestored when AC returns
+        assert!(state.apply_reading(on_batt, t0 + Duration::seconds(10)).is_empty());
+        let actions = state.apply_reading(on_batt, t0 + Duration::seconds(13));
+        assert!(matches!(actions.as_slice(), [SafetyAction::NotifyOutage { .. }]));
+
+        assert!(state.apply_reading(on_batt, t0 + Duration::seconds(15)).is_empty());
+
+        let restored = state.apply_reading(online, t0 + Duration::seconds(16));
+        assert!(matches!(restored.as_slice(), [SafetyAction::NotifyRestored { .. }]));
+    }
+
+    #[test]
+    fn debounces_auto_shutdown_and_cancels_on_power_restore() {
+        let mut state = MonitorState::new("COM3");
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 21, 0, 0).unwrap();
+        state.set_auto_shutdown(true, t0);
+
+        let online = parse_q1_response("(220.1 220.1 219.7 016 50.0 13.5 30.0 00001001\r").unwrap();
+        // 11.5V is ~18% (<= 25%)
+        let low_batt =
+            parse_q1_response("(000.0 000.0 218.0 025 50.0 11.5 32.0 10001001\r").unwrap();
+        // 12.1V is 50% (> 25%)
+        let mid_batt =
+            parse_q1_response("(000.0 000.0 218.0 025 50.0 12.1 32.0 10001001\r").unwrap();
+
+        state.apply_reading(online, t0);
+        // Temporary sag <=25% for 6s then recovers to 50% -> must NOT trigger shutdown
+        state.apply_reading(low_batt, t0 + Duration::seconds(1));
+        state.apply_reading(low_batt, t0 + Duration::seconds(7));
+        let recovery = state.apply_reading(mid_batt, t0 + Duration::seconds(8));
+        assert!(!recovery.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
+        assert!(state.shutdown_deadline.is_none());
+
+        // Continuous <=25% for 12s -> triggers shutdown
+        state.apply_reading(low_batt, t0 + Duration::seconds(10));
+        let before = state.apply_reading(low_batt, t0 + Duration::seconds(21));
+        assert!(!before.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
+
+        let triggered = state.apply_reading(low_batt, t0 + Duration::seconds(22));
+        assert!(triggered.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
+        assert!(state.shutdown_deadline.is_some());
+
+        // AC returns during 30s countdown -> auto-cancels shutdown
+        let cancelled = state.apply_reading(online, t0 + Duration::seconds(26));
+        assert!(cancelled.contains(&SafetyAction::CancelShutdown { user_cancelled: false }));
+        assert!(state.shutdown_deadline.is_none());
     }
 
     #[test]
@@ -235,13 +452,10 @@ mod tests {
         let online = parse_q1_response("(220.1 220.1 219.7 016 50.0 13.5 30.0 00001001\r").unwrap();
 
         state.apply_reading(online, t0);
-        state.apply_reading(online, t0 + chrono::Duration::hours(25));
+        state.apply_reading(online, t0 + Duration::hours(25));
 
         assert_eq!(state.voltage_history.len(), 1);
-        assert_eq!(
-            state.voltage_history[0].timestamp,
-            t0 + chrono::Duration::hours(25)
-        );
+        assert_eq!(state.voltage_history[0].timestamp, t0 + Duration::hours(25));
     }
 
     #[test]
@@ -251,8 +465,8 @@ mod tests {
         let online = parse_q1_response("(220.1 220.1 219.7 016 50.0 13.5 30.0 00001001\r").unwrap();
 
         state.apply_reading(online, t0);
-        state.apply_disconnect("Access denied", t0 + chrono::Duration::seconds(2));
-        state.apply_disconnect("Access denied", t0 + chrono::Duration::seconds(3));
+        state.apply_disconnect("Access denied", t0 + Duration::seconds(2));
+        state.apply_disconnect("Access denied", t0 + Duration::seconds(3));
 
         assert_eq!(state.ups_state, UpsState::Disconnected);
         assert_eq!(state.events.len(), 2);
