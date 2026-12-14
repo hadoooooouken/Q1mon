@@ -220,15 +220,30 @@ pub fn normalize_to_12v_equivalent(raw_voltage: f32, nominal_battery_v: Option<f
     pack_v / scale
 }
 
+/// Infers nominal battery pack voltage from the first valid pack-level `Q1` reading (`>= 4.0V`)
+/// when the UPS does not respond to `F\r`.
+pub fn infer_nominal_pack_voltage(raw_voltage: f32) -> Option<f32> {
+    if !raw_voltage.is_finite() || raw_voltage < 4.0 {
+        return None; // per-cell: without F\r keep fallback x6 (12V)
+    }
+    Some(match raw_voltage {
+        v if v <= 16.5 => 12.0,
+        v if v <= 33.0 => 24.0,
+        v if v <= 46.0 => 36.0,
+        v if v <= 66.0 => 48.0,
+        v => (v / 12.5).round().max(1.0) * 12.0,
+    })
+}
+
 /// Maps 12V-equivalent lead-acid AGM battery voltage to `0..=100`% via a piecewise-linear curve.
-/// Handles both pack voltage (`10.8V..13.5V`) and per-cell voltage (`1.80V..2.25V`),
-/// as well as 24V/48V packs when `nominal_battery_v` is known from `F\r`.
+/// Handles both pack voltage (`10.8V..13.4V`) and per-cell voltage (`1.80V..2.23V`),
+/// as well as 24V/48V packs when `nominal_battery_v` is known from `F\r` or inferred.
 pub fn battery_voltage_to_percent(raw_voltage: f32, nominal_battery_v: Option<f32>) -> u8 {
     let v = normalize_to_12v_equivalent(raw_voltage, nominal_battery_v);
     if v <= 10.80 {
         return 0;
     }
-    if v >= 13.50 {
+    if v >= 13.40 {
         return 100;
     }
 
@@ -237,7 +252,7 @@ pub fn battery_voltage_to_percent(raw_voltage: f32, nominal_battery_v: Option<f3
         (11.60, 20.0),
         (12.10, 50.0),
         (12.70, 85.0),
-        (13.50, 100.0),
+        (13.40, 100.0),
     ];
 
     for pair in CURVE.windows(2) {
@@ -252,11 +267,13 @@ pub fn battery_voltage_to_percent(raw_voltage: f32, nominal_battery_v: Option<f3
     100
 }
 
-/// Derives the UI state from a live `Q1` reading, computed battery percentage, and nominal pack voltage.
+/// Derives the UI state from a live `Q1` reading, computed battery percentage, nominal pack voltage,
+/// and previous UPS state (applying hysteresis between `Online` and `Charging`).
 pub fn classify_ups_state(
     reading: &Q1Reading,
     battery_percent: u8,
     nominal_battery_v: Option<f32>,
+    prev_state: UpsState,
 ) -> UpsState {
     if reading.status.battery_low || battery_percent <= 20 || reading.status.ups_failed {
         return UpsState::Critical;
@@ -269,8 +286,14 @@ pub fn classify_ups_state(
     }
 
     let eq_12v = normalize_to_12v_equivalent(reading.battery_voltage, nominal_battery_v);
-    // Absorption/bulk charging sits noticeably above 13.5V float (~13.8V–14.5V).
-    if eq_12v >= 13.75 || battery_percent < 100 {
+    let is_charging = if prev_state == UpsState::Charging {
+        // Exit Charging only after voltage drops toward float and charge reaches >= 96%
+        eq_12v >= 13.85 || battery_percent < 96
+    } else {
+        // Enter Charging on clear bulk/absorption (>14.0V) or noticeable discharge (<92%)
+        eq_12v >= 14.00 || battery_percent < 92
+    };
+    if is_charging {
         return UpsState::Charging;
     }
 
@@ -343,7 +366,8 @@ mod tests {
             classify_ups_state(
                 &on_battery,
                 battery_voltage_to_percent(on_battery.battery_voltage, None),
-                None
+                None,
+                UpsState::Online,
             ),
             UpsState::OnBattery
         );
@@ -351,7 +375,12 @@ mod tests {
         let avr = parse_q1_response("(185.0 185.0 218.0 020 50.0 13.5 31.0 00101001\r").unwrap();
         assert!(avr.status.avr_active);
         assert_eq!(
-            classify_ups_state(&avr, battery_voltage_to_percent(avr.battery_voltage, None), None),
+            classify_ups_state(
+                &avr,
+                battery_voltage_to_percent(avr.battery_voltage, None),
+                None,
+                UpsState::Online,
+            ),
             UpsState::Avr
         );
 
@@ -360,7 +389,8 @@ mod tests {
             classify_ups_state(
                 &charging,
                 battery_voltage_to_percent(charging.battery_voltage, None),
-                None
+                None,
+                UpsState::Online,
             ),
             UpsState::Charging
         );
@@ -371,7 +401,8 @@ mod tests {
             classify_ups_state(
                 &critical_flag,
                 battery_voltage_to_percent(critical_flag.battery_voltage, None),
-                None
+                None,
+                UpsState::Online,
             ),
             UpsState::Critical
         );
@@ -384,6 +415,7 @@ mod tests {
         assert_eq!(battery_voltage_to_percent(11.6, None), 20);
         assert_eq!(battery_voltage_to_percent(12.1, None), 50);
         assert_eq!(battery_voltage_to_percent(12.7, None), 85);
+        assert_eq!(battery_voltage_to_percent(13.4, None), 100);
         assert_eq!(battery_voltage_to_percent(13.5, None), 100);
         assert_eq!(battery_voltage_to_percent(14.2, None), 100);
 
@@ -415,5 +447,45 @@ mod tests {
         let raw = "(220.1 220.1 219.7 016 50.0 13.5 --.- 00001001\r";
         let reading = parse_q1_response(raw).expect("valid Q1 frame without temp sensor");
         assert_eq!(reading.temperature_c, None);
+    }
+
+    #[test]
+    fn charging_hysteresis_avoids_float_chatter() {
+        let float_13_4 = parse_q1_response("(220.0 220.0 220.0 015 50.0 13.4 30.0 00001001\r").unwrap();
+        let pct_13_4 = battery_voltage_to_percent(float_13_4.battery_voltage, None);
+        assert_eq!(pct_13_4, 100);
+        assert_eq!(
+            classify_ups_state(&float_13_4, pct_13_4, None, UpsState::Online),
+            UpsState::Online
+        );
+
+        // 13.9V from Online stays Online (below 14.00V entry threshold)
+        let mid_13_9 = parse_q1_response("(220.0 220.0 220.0 015 50.0 13.9 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(&mid_13_9, 100, None, UpsState::Online),
+            UpsState::Online
+        );
+        // 13.9V from Charging stays Charging (above 13.85V exit threshold)
+        assert_eq!(
+            classify_ups_state(&mid_13_9, 100, None, UpsState::Charging),
+            UpsState::Charging
+        );
+
+        // Drops to 13.6V float with >=96% -> exits Charging to Online
+        let float_13_6 = parse_q1_response("(220.0 220.0 220.0 015 50.0 13.6 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(&float_13_6, 100, None, UpsState::Charging),
+            UpsState::Online
+        );
+    }
+
+    #[test]
+    fn infers_nominal_pack_voltage_from_raw_reading() {
+        assert_eq!(infer_nominal_pack_voltage(2.25), None);
+        assert_eq!(infer_nominal_pack_voltage(13.5), Some(12.0));
+        assert_eq!(infer_nominal_pack_voltage(27.2), Some(24.0));
+        assert_eq!(infer_nominal_pack_voltage(40.5), Some(36.0));
+        assert_eq!(infer_nominal_pack_voltage(54.4), Some(48.0));
+        assert_eq!(infer_nominal_pack_voltage(96.0), Some(96.0));
     }
 }

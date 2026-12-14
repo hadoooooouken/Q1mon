@@ -6,7 +6,10 @@ use chrono::Local;
 use eframe::egui;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
-use crate::protocol::{Q1Reading, UpsStatusFlags, parse_f_rating_response, parse_q1_response};
+use crate::protocol::{
+    Q1Reading, UpsStatusFlags, infer_nominal_pack_voltage, parse_f_rating_response,
+    parse_q1_response,
+};
 use crate::settings::AppSettings;
 use crate::state::{MonitorState, SafetyAction};
 use crate::tray::{NotifyKind, TrayHandle};
@@ -147,6 +150,7 @@ fn run_serial_loop(
 
     let mut port: Option<Box<dyn SerialPort>> = None;
     let mut consecutive_errors: u8 = 0;
+    let mut rating_resolved = false;
     let mut last_port_scan = Instant::now();
     let pctx = PollerCtx {
         state: &state,
@@ -178,12 +182,9 @@ fn run_serial_loop(
 
         if port.is_none() {
             match open_q1_port(&active_port_name) {
-                Ok(mut opened) => {
-                    let nominal = query_rating(opened.as_mut());
-                    if let Ok(mut guard) = state.lock() {
-                        guard.set_nominal_battery_voltage(nominal);
-                    }
+                Ok(opened) => {
                     consecutive_errors = 0;
+                    rating_resolved = false;
                     port = Some(opened);
                 }
                 Err(err) => {
@@ -200,6 +201,15 @@ fn run_serial_loop(
             match query_q1(serial.as_mut()) {
                 Ok(reading) => {
                     consecutive_errors = 0;
+                    if !rating_resolved {
+                        let nominal = query_rating(serial.as_mut())
+                            .or_else(|| query_rating(serial.as_mut()))
+                            .or_else(|| infer_nominal_pack_voltage(reading.battery_voltage));
+                        if let Ok(mut guard) = state.lock() {
+                            guard.set_nominal_battery_voltage(nominal);
+                        }
+                        rating_resolved = true;
+                    }
                     let (actions, tip) = {
                         let mut guard = state.lock().expect("state lock poisoned");
                         let actions = guard.apply_reading(reading, Local::now());

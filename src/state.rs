@@ -3,7 +3,8 @@ use std::collections::VecDeque;
 use chrono::{DateTime, Duration, Local};
 
 use crate::protocol::{
-    Q1Reading, UpsState, battery_voltage_to_percent, classify_ups_state, pack_battery_voltage,
+    Q1Reading, UpsState, battery_voltage_to_percent, classify_ups_state,
+    infer_nominal_pack_voltage, pack_battery_voltage,
 };
 
 const HISTORY_WINDOW_SECS: i64 = 24 * 60 * 60;
@@ -163,10 +164,15 @@ impl MonitorState {
     /// Applies a fresh `Q1` reading, records 24h voltage samples, logs state transitions,
     /// and evaluates debounced notification & auto-shutdown safety actions.
     pub fn apply_reading(&mut self, reading: Q1Reading, now: DateTime<Local>) -> Vec<SafetyAction> {
+        if self.nominal_battery_voltage.is_none() {
+            self.nominal_battery_voltage = infer_nominal_pack_voltage(reading.battery_voltage);
+        }
+
         let pack_v = pack_battery_voltage(reading.battery_voltage, self.nominal_battery_voltage);
         let pct = battery_voltage_to_percent(reading.battery_voltage, self.nominal_battery_voltage);
-        let next_state = classify_ups_state(&reading, pct, self.nominal_battery_voltage);
         let prev_state = self.ups_state;
+        let next_state =
+            classify_ups_state(&reading, pct, self.nominal_battery_voltage, prev_state);
         let was_connected = self.connected;
 
         self.connected = true;
@@ -535,5 +541,37 @@ mod tests {
         assert!(!state.refresh_shutdown_active(expired_at));
         assert!(state.shutdown_deadline.is_none());
         assert!(state.shutdown_remaining_secs(expired_at).is_none());
+    }
+
+    #[test]
+    fn infers_and_locks_24v_nominal_when_f_rating_unavailable() {
+        let mut state = MonitorState::new("COM3");
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 21, 0, 0).unwrap();
+
+        let online_24v =
+            parse_q1_response("(220.0 220.0 220.0 020 50.0 27.0 30.0 00001001\r").unwrap();
+        state.apply_reading(online_24v, t0);
+        assert_eq!(state.nominal_battery_voltage, Some(24.0));
+        assert_eq!(state.battery_percent, 100);
+        assert_eq!(state.ups_state, UpsState::Online);
+
+        // Even if voltage drops during discharge, inferred nominal stays locked at 24V
+        let sag_24v =
+            parse_q1_response("(000.0 000.0 220.0 025 50.0 24.8 32.0 10001001\r").unwrap();
+        state.apply_reading(sag_24v, t0 + Duration::seconds(6));
+        assert_eq!(state.nominal_battery_voltage, Some(24.0));
+        assert_eq!(state.ups_state, UpsState::OnBattery);
+
+        // And a 48V pack sagging into the 36V voltage range (45.0V) stays locked at 48V
+        let mut state_48v = MonitorState::new("COM4");
+        let online_48v =
+            parse_q1_response("(220.0 220.0 220.0 020 50.0 54.0 30.0 00001001\r").unwrap();
+        state_48v.apply_reading(online_48v, t0);
+        assert_eq!(state_48v.nominal_battery_voltage, Some(48.0));
+
+        let sag_48v =
+            parse_q1_response("(000.0 000.0 220.0 025 50.0 45.0 32.0 10001001\r").unwrap();
+        state_48v.apply_reading(sag_48v, t0 + Duration::seconds(6));
+        assert_eq!(state_48v.nominal_battery_voltage, Some(48.0));
     }
 }
