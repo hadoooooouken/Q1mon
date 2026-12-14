@@ -379,7 +379,10 @@ mod win_impl {
                             .status();
                         state.shutdown_active.store(false, Ordering::Release);
                     }
-                    restore_main_window(state);
+                    let main_hwnd = resolve_main_hwnd(state);
+                    if !main_hwnd.is_null() {
+                        PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
+                    }
                     state.egui_ctx.send_viewport_cmd(ViewportCommand::Close);
                     state.egui_ctx.request_repaint();
                 }
@@ -420,9 +423,7 @@ mod win_impl {
         ctx.found
     }
 
-    fn restore_main_window(state: &TrayInner) {
-        state.window_visible.store(true, Ordering::Release);
-        // Wake Win32 HWND directly in case winit stopped delivering redraws while hidden
+    fn resolve_main_hwnd(state: &TrayInner) -> HWND {
         let tray_hwnd = state.hwnd.load(Ordering::Acquire) as HWND;
         let mut main_hwnd = state.main_hwnd.load(Ordering::Acquire) as HWND;
         if main_hwnd.is_null() || unsafe { IsWindow(main_hwnd) } == 0 {
@@ -431,6 +432,13 @@ mod win_impl {
                 state.main_hwnd.store(main_hwnd as isize, Ordering::Release);
             }
         }
+        main_hwnd
+    }
+
+    fn restore_main_window(state: &TrayInner) {
+        state.window_visible.store(true, Ordering::Release);
+        // Wake Win32 HWND directly in case winit stopped delivering redraws while hidden
+        let main_hwnd = resolve_main_hwnd(state);
         if !main_hwnd.is_null() {
             unsafe {
                 ShowWindow(main_hwnd, SW_RESTORE);
