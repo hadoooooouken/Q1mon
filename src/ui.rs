@@ -112,6 +112,13 @@ impl UpsMonitorApp {
         ctx.set_theme(egui::Theme::Dark);
         ctx.send_viewport_cmd(ViewportCommand::SetTheme(egui::SystemTheme::Dark));
 
+        // Append built-in Hack font as fallback for Proportional so arrows (→) render cleanly without system_fonts.
+        let mut fonts = egui::FontDefinitions::default();
+        if let Some(prop) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+            prop.push("Hack".to_owned());
+        }
+        ctx.set_fonts(fonts);
+
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = BG_BLACK;
         visuals.window_fill = SURFACE_SUBTLE;
@@ -563,13 +570,27 @@ impl UpsMonitorApp {
                 TEXT_SECONDARY
             },
         );
-        let chevron = if self.drawer_open { "▴" } else { "▾" };
-        ui.painter().text(
-            Pos2::new(header_rect.right() - 18.0, header_rect.center().y),
-            Align2::RIGHT_CENTER,
-            chevron,
-            FontId::proportional(12.0),
-            TEXT_MUTED,
+        // Vector chevron so it stays razor-sharp at any DPI without relying on font glyphs
+        let cx = header_rect.right() - 22.0;
+        let cy = header_rect.center().y;
+        let chevron_color = if header_resp.hovered() {
+            TEXT_PRIMARY
+        } else {
+            TEXT_MUTED
+        };
+        let (dy_edge, dy_tip) = if self.drawer_open {
+            (2.2_f32, -2.2_f32)
+        } else {
+            (-2.2_f32, 2.2_f32)
+        };
+        let stroke = Stroke::new(1.5, chevron_color);
+        ui.painter().line_segment(
+            [Pos2::new(cx - 4.5, cy + dy_edge), Pos2::new(cx, cy + dy_tip)],
+            stroke,
+        );
+        ui.painter().line_segment(
+            [Pos2::new(cx, cy + dy_tip), Pos2::new(cx + 4.5, cy + dy_edge)],
+            stroke,
         );
         if header_resp.clicked() {
             self.toggle_drawer(ctx);
