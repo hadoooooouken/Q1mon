@@ -7,8 +7,8 @@ use eframe::egui;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
 
 use crate::protocol::{
-    Q1Reading, UpsStatusFlags, infer_nominal_pack_voltage, parse_f_rating_response,
-    parse_q1_response,
+    Q1Reading, UpsStatusFlags, infer_nominal_pack_voltage, nominal_matches_pack_reading,
+    parse_f_rating_response, parse_q1_response,
 };
 use crate::settings::AppSettings;
 use crate::state::{MonitorState, SafetyAction};
@@ -202,7 +202,10 @@ fn run_serial_loop(
                     consecutive_errors = 0;
                     if !rating_resolved {
                         let queried = query_rating(serial.as_mut())
-                            .or_else(|| query_rating(serial.as_mut()));
+                            .or_else(|| query_rating(serial.as_mut()))
+                            .filter(|&nominal| {
+                                nominal_matches_pack_reading(reading.battery_voltage, nominal)
+                            });
                         if let Ok(mut guard) = state.lock() {
                             if let Some(nominal) = queried {
                                 guard.set_nominal_battery_voltage(Some(nominal));

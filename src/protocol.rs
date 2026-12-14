@@ -220,6 +220,20 @@ pub fn normalize_to_12v_equivalent(raw_voltage: f32, nominal_battery_v: Option<f
     pack_v / scale
 }
 
+/// Checks whether an `F\r` nominal battery voltage agrees with the live `Q1` reading.
+/// Some 24V/48V UPS models report pack rating in `F\r` while reporting a 12V-normalized
+/// voltage in `Q1\r`, or vice versa.
+pub fn nominal_matches_pack_reading(raw_voltage: f32, nominal_v: f32) -> bool {
+    if !raw_voltage.is_finite() || !nominal_v.is_finite() || nominal_v <= 0.0 {
+        return false;
+    }
+    if raw_voltage < 4.0 {
+        return true; // per-cell: nominal from F\r determines the cell multiplier
+    }
+    let ratio = raw_voltage / nominal_v;
+    (0.75..=1.35).contains(&ratio)
+}
+
 /// Infers nominal battery pack voltage from the first valid pack-level `Q1` reading (`>= 4.0V`)
 /// when the UPS does not respond to `F\r`.
 pub fn infer_nominal_pack_voltage(raw_voltage: f32) -> Option<f32> {
@@ -487,5 +501,18 @@ mod tests {
         assert_eq!(infer_nominal_pack_voltage(40.5), Some(36.0));
         assert_eq!(infer_nominal_pack_voltage(54.4), Some(48.0));
         assert_eq!(infer_nominal_pack_voltage(96.0), Some(96.0));
+    }
+
+    #[test]
+    fn validates_f_nominal_against_pack_reading() {
+        assert!(nominal_matches_pack_reading(13.6, 12.0));
+        assert!(nominal_matches_pack_reading(27.2, 24.0));
+        assert!(nominal_matches_pack_reading(45.0, 48.0));
+        assert!(nominal_matches_pack_reading(2.25, 24.0)); // per-cell always accepted
+
+        assert!(!nominal_matches_pack_reading(13.6, 24.0)); // 24V F\r with 12V-scaled Q1
+        assert!(!nominal_matches_pack_reading(27.2, 12.0)); // 12V F\r with 24V pack Q1
+        assert!(!nominal_matches_pack_reading(13.6, 0.0));
+        assert!(!nominal_matches_pack_reading(f32::NAN, 12.0));
     }
 }
