@@ -4,7 +4,7 @@ A minimalist, OLED-dark Windows desktop monitor for UPS units speaking the **Meg
 
 ## Screenshots
 
-| Online · Normal | On Battery (Drawer Expanded) | Charging (Power Restored) |
+| Online | On Battery | Charging |
 | :---: | :---: | :---: |
 | ![Online Normal](screenshots/01-online_normal.png) | ![On Battery](screenshots/02-on_battery.png) | ![Charging](screenshots/03-charging.png) |
 
