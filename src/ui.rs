@@ -759,13 +759,7 @@ impl UpsMonitorApp {
                 .monospace(),
         );
         bar_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let cancel_btn = ui.add(
-                egui::Button::new(RichText::new("Cancel").size(11.0).color(TEXT_PRIMARY))
-                    .fill(Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 70))
-                    .stroke(Stroke::new(1.0, ACCENT_CRITICAL))
-                    .corner_radius(CornerRadius::same(4)),
-            );
-            if cancel_btn.clicked() {
+            if shutdown_cancel_button(ui).clicked() {
                 let _ = self.cmd_tx.send(PollerCommand::CancelShutdown);
             }
         });
@@ -812,26 +806,52 @@ impl UpsMonitorApp {
 
                     ui.add_space(6.0);
 
-                    let volt = match snap.battery_voltage {
-                        Some(v) if snap.connected => format!("{v:.1} V"),
-                        _ => "--.- V".to_string(),
-                    };
-                    ui.label(RichText::new(volt).size(12.0).color(TEXT_MUTED).monospace());
+                    if let Some(secs) = snap.shutdown_remaining_secs {
+                        ui.label(
+                            RichText::new(format!("{secs}s"))
+                                .size(13.0)
+                                .color(ACCENT_CRITICAL)
+                                .monospace(),
+                        );
 
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let expand = ui.add(
-                            egui::Button::new(RichText::new("Expand").size(11.0).color(TEXT_MUTED))
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if shutdown_cancel_button(ui).clicked() {
+                                let _ = self.cmd_tx.send(PollerCommand::CancelShutdown);
+                            }
+                        });
+                    } else {
+                        let volt = match snap.battery_voltage {
+                            Some(v) if snap.connected => format!("{v:.1} V"),
+                            _ => "--.- V".to_string(),
+                        };
+                        ui.label(RichText::new(volt).size(12.0).color(TEXT_MUTED).monospace());
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let expand = ui.add(
+                                egui::Button::new(
+                                    RichText::new("Expand").size(11.0).color(TEXT_MUTED),
+                                )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::new(1.0, HAIRLINE))
                                 .corner_radius(CornerRadius::same(6)),
-                        );
-                        if expand.clicked() {
-                            self.toggle_mini_mode(ctx);
-                        }
-                    });
+                            );
+                            if expand.clicked() {
+                                self.toggle_mini_mode(ctx);
+                            }
+                        });
+                    }
                 });
             });
     }
+}
+
+fn shutdown_cancel_button(ui: &mut Ui) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new("Cancel").size(11.0).color(TEXT_PRIMARY))
+            .fill(Color32::from_rgba_unmultiplied(0xEF, 0x44, 0x44, 70))
+            .stroke(Stroke::new(1.0, ACCENT_CRITICAL))
+            .corner_radius(CornerRadius::same(4)),
+    )
 }
 
 fn segmented_pill_btn(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
