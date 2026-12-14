@@ -241,7 +241,7 @@ impl MonitorState {
             self.shutdown_deadline = None;
         }
 
-        if reading.status.utility_fail {
+        if reading.status.utility_fail && !reading.status.test_active {
             let outage_start = *self.outage_since.get_or_insert(now);
             if !self.outage_notified
                 && (now - outage_start).num_seconds() >= OUTAGE_NOTIFY_DEBOUNCE_SECS
@@ -655,5 +655,24 @@ mod tests {
             t0 + Duration::seconds(20 + SHUTDOWN_DEBOUNCE_SECS),
         );
         assert!(retrigger.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
+    }
+
+    #[test]
+    fn self_test_with_utility_fail_does_not_trigger_outage_or_shutdown() {
+        let mut state = MonitorState::new("COM3");
+        state.auto_shutdown_enabled = true;
+        let t0 = Local.with_ymd_and_hms(2026, 12, 15, 0, 0, 0).unwrap();
+
+        // Status bits: utility_fail=1 (b7), battery_low=1 (b6), test_active=1 (b2)
+        let self_test_low =
+            parse_q1_response("(220.0 220.0 220.0 025 50.0 11.4 30.0 11001101\r").unwrap();
+        assert!(self_test_low.status.utility_fail);
+        assert!(self_test_low.status.test_active);
+
+        let a1 = state.apply_reading(self_test_low, t0);
+        let a2 = state.apply_reading(self_test_low, t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS + 5));
+        assert!(a1.is_empty());
+        assert!(a2.is_empty());
+        assert!(state.shutdown_deadline.is_none());
     }
 }
