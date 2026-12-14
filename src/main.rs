@@ -14,7 +14,7 @@ use eframe::egui;
 use crate::poller::spawn_poller;
 use crate::settings::AppSettings;
 use crate::state::MonitorState;
-use crate::tray::TrayHandle;
+use crate::tray::{TrayHandle, acquire_single_instance};
 use crate::ui::{FULL_HEIGHT, FULL_WIDTH, UpsMonitorApp};
 
 fn parse_cli_args() -> (Option<String>, bool) {
@@ -44,6 +44,15 @@ fn parse_cli_args() -> (Option<String>, bool) {
 
 fn main() -> eframe::Result {
     let (cli_port, mock) = parse_cli_args();
+    let _single_instance = if !mock {
+        match acquire_single_instance() {
+            Some(guard) => Some(guard),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+
     let settings = AppSettings::load();
     let initial_label = if mock {
         "MOCK".to_string()

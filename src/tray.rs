@@ -20,6 +20,7 @@ pub struct TrayHandle {
 
 struct TrayInner {
     hwnd: AtomicIsize,
+    main_hwnd: AtomicIsize,
     auto_shutdown: AtomicBool,
     shutdown_active: AtomicBool,
     exit_requested: AtomicBool,
@@ -38,6 +39,7 @@ impl TrayHandle {
     ) -> Self {
         let inner = Arc::new(TrayInner {
             hwnd: AtomicIsize::new(0),
+            main_hwnd: AtomicIsize::new(0),
             auto_shutdown: AtomicBool::new(initial_auto_shutdown),
             shutdown_active: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
@@ -87,40 +89,91 @@ impl TrayHandle {
     }
 }
 
+/// RAII guard holding the Windows single-instance named mutex for the process lifetime.
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.handle) };
+        }
+    }
+}
+
+/// Acquires the single-instance mutex; if another instance is already running, wakes its window
+/// via the tray window and returns `None` so the caller can exit cleanly.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    #[cfg(windows)]
+    {
+        win_impl::acquire_single_instance_win()
+    }
+    #[cfg(not(windows))]
+    {
+        Some(SingleInstanceGuard {})
+    }
+}
+
 #[cfg(windows)]
 mod win_impl {
     use std::os::windows::process::CommandExt;
     use std::process::Command;
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, LRESULT, POINT,
+        WPARAM,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
     use windows_sys::Win32::UI::Shell::{
         NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_ERROR, NIIF_INFO, NIIF_WARNING, NIM_ADD,
         NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IMAGE_ICON,
-        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
-        MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_RESTORE, SetForegroundWindow,
-        ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-        TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
+        DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW, GetCursorPos, GetMessageW,
+        GetWindowTextW, GetWindowThreadProcessId, IMAGE_ICON, IsWindow, LR_DEFAULTSIZE,
+        LR_SHARED, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_RESTORE,
+        SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+        TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
 
     use super::*;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+    const WM_TRAY_SHOW: u32 = WM_APP + 2;
+    const TRAY_CLASS_NAME: &str = "Q1monTrayWindow";
     const TRAY_ICON_ID: u32 = 1;
     const CMD_SHOW: usize = 1001;
     const CMD_TOGGLE_AUTO_SHUTDOWN: usize = 1002;
     const CMD_EXIT: usize = 1003;
 
     static TRAY_STATE: OnceLock<Arc<TrayInner>> = OnceLock::new();
+    static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+    pub fn acquire_single_instance_win() -> Option<SingleInstanceGuard> {
+        let mutex_name = to_wide("Local\\Q1mon_SingleInstance");
+        let handle: HANDLE = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+        if !handle.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe { CloseHandle(handle) };
+            let class_name = to_wide(TRAY_CLASS_NAME);
+            let existing_hwnd = unsafe { FindWindowW(class_name.as_ptr(), null()) };
+            if !existing_hwnd.is_null() {
+                unsafe { PostMessageW(existing_hwnd, WM_TRAY_SHOW, 0, 0) };
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
 
     pub fn spawn_tray_thread(inner: Arc<TrayInner>) {
         let _ = TRAY_STATE.set(Arc::clone(&inner));
@@ -134,9 +187,31 @@ mod win_impl {
         }
     }
 
+    unsafe fn add_tray_icon(hwnd: HWND) {
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        // Resource ID 1 is the application icon embedded by winresource in build.rs
+        let hicon = unsafe {
+            LoadImageW(
+                hinstance,
+                std::ptr::without_provenance::<u16>(1),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            )
+        };
+
+        let mut nid = make_nid(hwnd);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY_CALLBACK;
+        nid.hIcon = hicon;
+        copy_wide_slice(&mut nid.szTip, "Q1mon — UPS Monitor");
+        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+    }
+
     unsafe fn run_tray_loop(inner: Arc<TrayInner>) {
         let hinstance = unsafe { GetModuleHandleW(null()) };
-        let class_name = to_wide("Q1monTrayWindow");
+        let class_name = to_wide(TRAY_CLASS_NAME);
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(tray_wnd_proc),
@@ -145,6 +220,9 @@ mod win_impl {
             ..Default::default()
         };
         unsafe { RegisterClassW(&wc) };
+
+        let tb_msg = unsafe { RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr()) };
+        WM_TASKBAR_CREATED.store(tb_msg, Ordering::Relaxed);
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -167,24 +245,7 @@ mod win_impl {
         }
         inner.hwnd.store(hwnd as isize, Ordering::Release);
 
-        // Resource ID 1 is the application icon embedded by winresource in build.rs
-        let hicon = unsafe {
-            LoadImageW(
-                hinstance,
-                std::ptr::without_provenance::<u16>(1),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_DEFAULTSIZE | LR_SHARED,
-            )
-        };
-
-        let mut nid = make_nid(hwnd);
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        nid.uCallbackMessage = WM_TRAY_CALLBACK;
-        nid.hIcon = hicon;
-        copy_wide_slice(&mut nid.szTip, "Q1mon — UPS Monitor");
-        unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
+        unsafe { add_tray_icon(hwnd) };
 
         let mut msg: MSG = unsafe { std::mem::zeroed() };
         while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
@@ -205,6 +266,12 @@ mod win_impl {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        let tb_msg = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+        if tb_msg != 0 && msg == tb_msg {
+            unsafe { add_tray_icon(hwnd) };
+            return 0;
+        }
+
         match msg {
             WM_TRAY_CALLBACK => {
                 let event = (lparam & 0xFFFF) as u32;
@@ -220,6 +287,12 @@ mod win_impl {
                         }
                     }
                     _ => {}
+                }
+                0
+            }
+            WM_TRAY_SHOW => {
+                if let Some(state) = TRAY_STATE.get() {
+                    restore_main_window(state);
                 }
                 0
             }
@@ -274,6 +347,7 @@ mod win_impl {
                 hwnd,
                 null(),
             ) as usize;
+            PostMessageW(hwnd, WM_NULL, 0, 0);
             DestroyMenu(menu);
 
             match cmd {
@@ -302,10 +376,48 @@ mod win_impl {
         }
     }
 
+    unsafe fn find_own_main_window(tray_hwnd: HWND) -> HWND {
+        struct Ctx {
+            pid: u32,
+            tray_hwnd: HWND,
+            found: HWND,
+        }
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+            let ctx = unsafe { &mut *(lparam as *mut Ctx) };
+            if hwnd == ctx.tray_hwnd {
+                return 1;
+            }
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+            if pid == ctx.pid {
+                let mut buf = [0u16; 32];
+                let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+                if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == "Q1mon" {
+                    ctx.found = hwnd;
+                    return 0;
+                }
+            }
+            1
+        }
+        let mut ctx = Ctx {
+            pid: unsafe { GetCurrentProcessId() },
+            tray_hwnd,
+            found: null_mut(),
+        };
+        unsafe { EnumWindows(Some(enum_proc), (&mut ctx as *mut Ctx) as LPARAM) };
+        ctx.found
+    }
+
     fn restore_main_window(state: &TrayInner) {
         // Wake Win32 HWND directly in case winit stopped delivering redraws while hidden
-        let title = to_wide("Q1mon");
-        let main_hwnd = unsafe { FindWindowW(null(), title.as_ptr()) };
+        let tray_hwnd = state.hwnd.load(Ordering::Acquire) as HWND;
+        let mut main_hwnd = state.main_hwnd.load(Ordering::Acquire) as HWND;
+        if main_hwnd.is_null() || unsafe { IsWindow(main_hwnd) } == 0 {
+            main_hwnd = unsafe { find_own_main_window(tray_hwnd) };
+            if !main_hwnd.is_null() {
+                state.main_hwnd.store(main_hwnd as isize, Ordering::Release);
+            }
+        }
         if !main_hwnd.is_null() {
             unsafe {
                 ShowWindow(main_hwnd, SW_RESTORE);
