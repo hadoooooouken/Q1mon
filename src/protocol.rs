@@ -59,7 +59,7 @@ pub struct Q1Reading {
     pub load_percent: u8,
     pub frequency_hz: f32,
     pub battery_voltage: f32,
-    pub temperature_c: f32,
+    pub temperature_c: Option<f32>,
     pub status: UpsStatusFlags,
 }
 
@@ -146,6 +146,12 @@ pub fn parse_q1_response(raw: &str) -> Result<Q1Reading, ParseError> {
         .parse()
         .map_err(|_| ParseError::InvalidNumber("load_percent", parts[3].to_string()))?;
 
+    let temperature_c = if parts[6].bytes().all(|b| matches!(b, b'-' | b'.')) {
+        None
+    } else {
+        Some(parse_f32(6, "temperature_c")?)
+    };
+
     Ok(Q1Reading {
         input_voltage: parse_f32(0, "input_voltage")?,
         fault_voltage: parse_f32(1, "fault_voltage")?,
@@ -153,7 +159,7 @@ pub fn parse_q1_response(raw: &str) -> Result<Q1Reading, ParseError> {
         load_percent: load_raw.min(100) as u8,
         frequency_hz: parse_f32(4, "frequency_hz")?,
         battery_voltage: parse_f32(5, "battery_voltage")?,
-        temperature_c: parse_f32(6, "temperature_c")?,
+        temperature_c,
         status: UpsStatusFlags::parse(parts[7])?,
     })
 }
@@ -286,7 +292,7 @@ mod tests {
         assert_eq!(reading.load_percent, 16);
         assert!((reading.frequency_hz - 50.0).abs() < 0.01);
         assert!((reading.battery_voltage - 13.5).abs() < 0.01);
-        assert!((reading.temperature_c - 30.0).abs() < 0.01);
+        assert!((reading.temperature_c.unwrap() - 30.0).abs() < 0.01);
         assert!(!reading.status.utility_fail);
         assert!(!reading.status.battery_low);
         assert!(!reading.status.avr_active);
@@ -402,5 +408,12 @@ mod tests {
             parse_q1_response("(220.0 220.0 220.0 010 50.0 13.5 30.0 00000002"),
             Err(ParseError::InvalidStatusBits(_))
         ));
+    }
+
+    #[test]
+    fn parses_missing_temperature_as_none() {
+        let raw = "(220.1 220.1 219.7 016 50.0 13.5 --.- 00001001\r";
+        let reading = parse_q1_response(raw).expect("valid Q1 frame without temp sensor");
+        assert_eq!(reading.temperature_c, None);
     }
 }

@@ -115,7 +115,7 @@ impl UpsMonitorApp {
             output_voltage: latest.map(|r| r.output_voltage),
             load_percent: latest.map(|r| r.load_percent),
             frequency_hz: latest.map(|r| r.frequency_hz),
-            temperature_c: latest.map(|r| r.temperature_c),
+            temperature_c: latest.and_then(|r| r.temperature_c),
             last_error: guard.last_error.clone(),
             auto_shutdown_enabled: guard.auto_shutdown_enabled,
             shutdown_remaining_secs: guard.shutdown_remaining_secs(now),

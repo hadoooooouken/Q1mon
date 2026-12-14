@@ -336,27 +336,48 @@ fn open_q1_port(port_name: &str) -> Result<Box<dyn SerialPort>, String> {
         .map_err(|e| format!("{port_name}: {e}"))
 }
 
-fn exchange_frame(port: &mut dyn SerialPort, command: &[u8]) -> Result<String, String> {
+fn exchange_frame(
+    port: &mut dyn SerialPort,
+    command: &[u8],
+    start_byte: u8,
+) -> Result<String, String> {
     let _ = port.clear(serialport::ClearBuffer::Input);
     port.write_all(command)
         .map_err(|e| format!("write error: {e}"))?;
     let _ = port.flush();
 
+    read_frame(port, start_byte, Instant::now() + SERIAL_TIMEOUT)
+}
+
+fn read_frame(
+    reader: &mut dyn std::io::Read,
+    start_byte: u8,
+    deadline: Instant,
+) -> Result<String, String> {
     let mut buf = [0u8; 128];
     let mut collected = Vec::with_capacity(64);
-    let deadline = Instant::now() + SERIAL_TIMEOUT;
+    let mut start_pos: Option<usize> = None;
 
-    while Instant::now() < deadline && collected.len() < 128 {
-        match port.read(&mut buf) {
+    while Instant::now() < deadline && collected.len() < 256 {
+        match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                collected.extend_from_slice(&buf[..n]);
-                if collected.contains(&b'\r') || collected.contains(&b'\n') {
-                    break;
+                for &b in &buf[..n] {
+                    if start_pos.is_none() {
+                        if b == start_byte {
+                            start_pos = Some(collected.len());
+                            collected.push(b);
+                        }
+                        continue; // discard trailing \n, \0, and command echo
+                    }
+                    if b == b'\r' || b == b'\n' {
+                        return Ok(String::from_utf8_lossy(&collected).into_owned());
+                    }
+                    collected.push(b);
                 }
             }
             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                if !collected.is_empty() {
+                if start_pos.is_some() {
                     break;
                 }
             }
@@ -364,22 +385,21 @@ fn exchange_frame(port: &mut dyn SerialPort, command: &[u8]) -> Result<String, S
         }
     }
 
-    if collected.is_empty() {
+    if start_pos.is_none() {
         return Err("timeout waiting for UPS response".to_string());
     }
-
     Ok(String::from_utf8_lossy(&collected).into_owned())
 }
 
 fn query_rating(port: &mut dyn SerialPort) -> Option<f32> {
-    let text = exchange_frame(port, b"F\r").ok()?;
+    let text = exchange_frame(port, b"F\r", b'#').ok()?;
     parse_f_rating_response(&text)
         .ok()
         .map(|r| r.battery_nominal_voltage)
 }
 
 fn query_q1(port: &mut dyn SerialPort) -> Result<Q1Reading, String> {
-    let text = exchange_frame(port, b"Q1\r")?;
+    let text = exchange_frame(port, b"Q1\r", b'(')?;
     parse_q1_response(&text).map_err(|e| e.to_string())
 }
 
@@ -419,7 +439,7 @@ fn run_mock_loop(
                     load_percent: 16,
                     frequency_hz: 50.0,
                     battery_voltage: 13.5,
-                    temperature_c: 30.0,
+                    temperature_c: Some(30.0),
                     status: UpsStatusFlags {
                         standby_type: true,
                         beeper_on: true,
@@ -453,7 +473,7 @@ fn run_mock_loop(
                 load_percent: 16 + ((tick % 3) as u8),
                 frequency_hz: 50.0,
                 battery_voltage: 13.5,
-                temperature_c: 30.0,
+                temperature_c: Some(30.0),
                 status: UpsStatusFlags {
                     standby_type: true,
                     beeper_on: true,
@@ -467,7 +487,7 @@ fn run_mock_loop(
                 load_percent: 22,
                 frequency_hz: 50.0,
                 battery_voltage: 13.5,
-                temperature_c: 31.5,
+                temperature_c: Some(31.5),
                 status: UpsStatusFlags {
                     avr_active: true,
                     standby_type: true,
@@ -482,7 +502,7 @@ fn run_mock_loop(
                 load_percent: 24,
                 frequency_hz: 50.0,
                 battery_voltage: 12.6 - ((cycle - 20) as f32) * 0.12,
-                temperature_c: 34.0,
+                temperature_c: Some(34.0),
                 status: UpsStatusFlags {
                     utility_fail: true,
                     standby_type: true,
@@ -497,7 +517,7 @@ fn run_mock_loop(
                 load_percent: 24,
                 frequency_hz: 50.0,
                 battery_voltage: 11.3,
-                temperature_c: 36.0,
+                temperature_c: Some(36.0),
                 status: UpsStatusFlags {
                     utility_fail: true,
                     battery_low: true,
@@ -513,7 +533,7 @@ fn run_mock_loop(
                 load_percent: 17,
                 frequency_hz: 50.0,
                 battery_voltage: 14.2,
-                temperature_c: 32.0,
+                temperature_c: Some(32.0),
                 status: UpsStatusFlags {
                     standby_type: true,
                     beeper_on: true,
@@ -552,5 +572,61 @@ fn run_mock_loop(
                 &pctx,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    struct ChunkedReader {
+        chunks: Vec<Vec<u8>>,
+        idx: usize,
+    }
+
+    impl std::io::Read for ChunkedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.idx >= self.chunks.len() {
+                return Ok(0);
+            }
+            let chunk = &self.chunks[self.idx];
+            let n = chunk.len().min(buf.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            self.idx += 1;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn read_frame_discards_leading_noise_nulls_and_echo() {
+        let mut reader = ChunkedReader {
+            chunks: vec![
+                b"\n\0\0Q1\r".to_vec(),
+                b"(220.1 220.1 ".to_vec(),
+                b"219.7 016 50.0 13.5 --.- 00001001\r\n".to_vec(),
+            ],
+            idx: 0,
+        };
+        let frame = read_frame(&mut reader, b'(', Instant::now() + Duration::from_secs(1))
+            .expect("should extract Q1 frame");
+        assert_eq!(frame, "(220.1 220.1 219.7 016 50.0 13.5 --.- 00001001");
+        let parsed = parse_q1_response(&frame).expect("extracted frame should parse");
+        assert_eq!(parsed.temperature_c, None);
+    }
+
+    #[test]
+    fn read_frame_extracts_rating_and_rejects_missing_start_byte() {
+        let mut rating_reader = Cursor::new(b"\0#220.0 003 12.00 50.0\r");
+        let rating =
+            read_frame(&mut rating_reader, b'#', Instant::now() + Duration::from_secs(1))
+                .expect("should extract F frame");
+        assert_eq!(rating, "#220.0 003 12.00 50.0");
+
+        let mut noise_only = Cursor::new(b"\n\0Q1\r");
+        let err = read_frame(&mut noise_only, b'(', Instant::now() + Duration::from_secs(1))
+            .expect_err("should fail without start byte");
+        assert!(err.contains("timeout"));
     }
 }
