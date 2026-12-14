@@ -379,6 +379,11 @@ mod win_impl {
                             .status();
                         state.shutdown_active.store(false, Ordering::Release);
                     }
+                    if !state.window_visible.load(Ordering::Acquire) {
+                        let nid_del = make_nid(hwnd);
+                        Shell_NotifyIconW(NIM_DELETE, &nid_del);
+                        std::process::exit(0);
+                    }
                     let main_hwnd = resolve_main_hwnd(state);
                     if !main_hwnd.is_null() {
                         PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
