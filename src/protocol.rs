@@ -1,0 +1,406 @@
+use std::fmt;
+
+/// Parsed status bits from a Megatec `Q1` response (`b7..b0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UpsStatusFlags {
+    /// `b7`: Utility power failed (running on battery).
+    pub utility_fail: bool,
+    /// `b6`: Battery voltage is critically low.
+    pub battery_low: bool,
+    /// `b5`: Automatic Voltage Regulation (Boost/Buck) active.
+    pub avr_active: bool,
+    /// `b4`: UPS hardware fault detected.
+    pub ups_failed: bool,
+    /// `b3`: UPS type is standby/off-line (`true`) vs on-line (`false`).
+    pub standby_type: bool,
+    /// `b2`: Self-test in progress.
+    pub test_active: bool,
+    /// `b1`: Shutdown command active.
+    pub shutdown_active: bool,
+    /// `b0`: Audible beeper enabled.
+    pub beeper_on: bool,
+}
+
+impl UpsStatusFlags {
+    /// Parses an 8-character binary flag string ordered `b7b6b5b4b3b2b1b0`.
+    pub fn parse(bits: &str) -> Result<Self, ParseError> {
+        let bytes = bits.as_bytes();
+        if bytes.len() != 8 {
+            return Err(ParseError::InvalidStatusBits(bits.to_string()));
+        }
+
+        let bit = |idx: usize| -> Result<bool, ParseError> {
+            match bytes[idx] {
+                b'1' => Ok(true),
+                b'0' => Ok(false),
+                _ => Err(ParseError::InvalidStatusBits(bits.to_string())),
+            }
+        };
+
+        Ok(Self {
+            utility_fail: bit(0)?,
+            battery_low: bit(1)?,
+            avr_active: bit(2)?,
+            ups_failed: bit(3)?,
+            standby_type: bit(4)?,
+            test_active: bit(5)?,
+            shutdown_active: bit(6)?,
+            beeper_on: bit(7)?,
+        })
+    }
+}
+
+/// Telemetry snapshot parsed from one Megatec `Q1\r` response.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Q1Reading {
+    pub input_voltage: f32,
+    pub fault_voltage: f32,
+    pub output_voltage: f32,
+    pub load_percent: u8,
+    pub frequency_hz: f32,
+    pub battery_voltage: f32,
+    pub temperature_c: f32,
+    pub status: UpsStatusFlags,
+}
+
+/// Rating parameters parsed from a Megatec `F\r` response (`#MMM.M QQQ SS.SS RR.R\r`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RatingInfo {
+    pub rating_voltage: f32,
+    pub rating_current: f32,
+    pub battery_nominal_voltage: f32,
+    pub rating_frequency_hz: f32,
+}
+
+/// High-level operational state derived from telemetry and connection status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpsState {
+    Online,
+    Charging,
+    OnBattery,
+    Avr,
+    Critical,
+    Disconnected,
+}
+
+impl UpsState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Online => "Online",
+            Self::Charging => "Charging",
+            Self::OnBattery => "On Battery",
+            Self::Avr => "AVR",
+            Self::Critical => "Critical",
+            Self::Disconnected => "Disconnected",
+        }
+    }
+}
+
+impl fmt::Display for UpsState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Errors produced when parsing a `Q1` or `F` frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    MissingHeader,
+    UnexpectedFieldCount(usize),
+    InvalidNumber(&'static str, String),
+    InvalidStatusBits(String),
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingHeader => write!(f, "missing frame header"),
+            Self::UnexpectedFieldCount(n) => write!(f, "unexpected field count {n}"),
+            Self::InvalidNumber(field, raw) => write!(f, "invalid {field} value '{raw}'"),
+            Self::InvalidStatusBits(bits) => write!(f, "invalid 8-bit status string '{bits}'"),
+        }
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// Parses a Megatec `Q1` response line:
+/// `(MMM.M NNN.N PPP.P QQQ RR.R SS.S TT.T b7b6b5b4b3b2b1b0\r`
+pub fn parse_q1_response(raw: &str) -> Result<Q1Reading, ParseError> {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix('(').ok_or(ParseError::MissingHeader)?;
+    let parts: Vec<&str> = body.split_whitespace().collect();
+    if parts.len() != 8 {
+        return Err(ParseError::UnexpectedFieldCount(parts.len()));
+    }
+
+    let parse_f32 = |idx: usize, name: &'static str| -> Result<f32, ParseError> {
+        parts[idx]
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| ParseError::InvalidNumber(name, parts[idx].to_string()))
+    };
+
+    let load_raw: u16 = parts[3]
+        .parse()
+        .map_err(|_| ParseError::InvalidNumber("load_percent", parts[3].to_string()))?;
+
+    Ok(Q1Reading {
+        input_voltage: parse_f32(0, "input_voltage")?,
+        fault_voltage: parse_f32(1, "fault_voltage")?,
+        output_voltage: parse_f32(2, "output_voltage")?,
+        load_percent: load_raw.min(100) as u8,
+        frequency_hz: parse_f32(4, "frequency_hz")?,
+        battery_voltage: parse_f32(5, "battery_voltage")?,
+        temperature_c: parse_f32(6, "temperature_c")?,
+        status: UpsStatusFlags::parse(parts[7])?,
+    })
+}
+
+/// Parses a Megatec `F` rating response line:
+/// `#MMM.M QQQ SS.SS RR.R\r`
+pub fn parse_f_rating_response(raw: &str) -> Result<RatingInfo, ParseError> {
+    let trimmed = raw.trim();
+    let body = trimmed.strip_prefix('#').ok_or(ParseError::MissingHeader)?;
+    let parts: Vec<&str> = body.split_whitespace().collect();
+    if parts.len() != 4 {
+        return Err(ParseError::UnexpectedFieldCount(parts.len()));
+    }
+
+    let parse_f32 = |idx: usize, name: &'static str| -> Result<f32, ParseError> {
+        parts[idx]
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| ParseError::InvalidNumber(name, parts[idx].to_string()))
+    };
+
+    Ok(RatingInfo {
+        rating_voltage: parse_f32(0, "rating_voltage")?,
+        rating_current: parse_f32(1, "rating_current")?,
+        battery_nominal_voltage: parse_f32(2, "battery_nominal_voltage")?,
+        rating_frequency_hz: parse_f32(3, "rating_frequency_hz")?,
+    })
+}
+
+/// Converts a raw `Q1` battery reading (`f32`) to full battery pack voltage.
+///
+/// If `raw_voltage < 4.0` (per-cell firmware reporting), multiplies the unrounded `f32`
+/// by `nominal_v / 2.0` (falling back to `6.0` for 12V packs when `F\r` is unavailable).
+pub fn pack_battery_voltage(raw_voltage: f32, nominal_battery_v: Option<f32>) -> f32 {
+    if !raw_voltage.is_finite() || raw_voltage <= 0.0 {
+        return 0.0;
+    }
+    if raw_voltage < 4.0 {
+        let multiplier = nominal_battery_v
+            .filter(|&v| v.is_finite() && (6.0..=240.0).contains(&v))
+            .map_or(6.0, |v| v / 2.0);
+        raw_voltage * multiplier
+    } else {
+        raw_voltage
+    }
+}
+
+/// Normalizes a pack voltage (or raw reading) onto a 12V-equivalent scale for curve lookup.
+pub fn normalize_to_12v_equivalent(raw_voltage: f32, nominal_battery_v: Option<f32>) -> f32 {
+    let pack_v = pack_battery_voltage(raw_voltage, nominal_battery_v);
+    if pack_v <= 0.0 {
+        return 0.0;
+    }
+    let scale = nominal_battery_v
+        .filter(|&v| v.is_finite() && (6.0..=240.0).contains(&v))
+        .map_or(1.0, |v| v / 12.0);
+    pack_v / scale
+}
+
+/// Maps 12V-equivalent lead-acid AGM battery voltage to `0..=100`% via a piecewise-linear curve.
+/// Handles both pack voltage (`10.8V..13.5V`) and per-cell voltage (`1.80V..2.25V`),
+/// as well as 24V/48V packs when `nominal_battery_v` is known from `F\r`.
+pub fn battery_voltage_to_percent(raw_voltage: f32, nominal_battery_v: Option<f32>) -> u8 {
+    let v = normalize_to_12v_equivalent(raw_voltage, nominal_battery_v);
+    if v <= 10.80 {
+        return 0;
+    }
+    if v >= 13.50 {
+        return 100;
+    }
+
+    const CURVE: [(f32, f32); 5] = [
+        (10.80, 0.0),
+        (11.60, 20.0),
+        (12.10, 50.0),
+        (12.70, 85.0),
+        (13.50, 100.0),
+    ];
+
+    for pair in CURVE.windows(2) {
+        let (v0, p0) = pair[0];
+        let (v1, p1) = pair[1];
+        if v <= v1 {
+            let t = (v - v0) / (v1 - v0);
+            return (p0 + t * (p1 - p0)).round().clamp(0.0, 100.0) as u8;
+        }
+    }
+
+    100
+}
+
+/// Derives the UI state from a live `Q1` reading, computed battery percentage, and nominal pack voltage.
+pub fn classify_ups_state(
+    reading: &Q1Reading,
+    battery_percent: u8,
+    nominal_battery_v: Option<f32>,
+) -> UpsState {
+    if reading.status.battery_low || battery_percent <= 20 || reading.status.ups_failed {
+        return UpsState::Critical;
+    }
+    if reading.status.utility_fail {
+        return UpsState::OnBattery;
+    }
+    if reading.status.avr_active {
+        return UpsState::Avr;
+    }
+
+    let eq_12v = normalize_to_12v_equivalent(reading.battery_voltage, nominal_battery_v);
+    // Absorption/bulk charging sits noticeably above 13.5V float (~13.8V–14.5V).
+    if eq_12v >= 13.75 || battery_percent < 100 {
+        return UpsState::Charging;
+    }
+
+    UpsState::Online
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_q1_frame() {
+        let raw = "(220.1 220.1 219.7 016 50.0 13.5 30.0 00001001\r";
+        let reading = parse_q1_response(raw).expect("valid Q1 frame");
+
+        assert!((reading.input_voltage - 220.1).abs() < 0.01);
+        assert!((reading.fault_voltage - 220.1).abs() < 0.01);
+        assert!((reading.output_voltage - 219.7).abs() < 0.01);
+        assert_eq!(reading.load_percent, 16);
+        assert!((reading.frequency_hz - 50.0).abs() < 0.01);
+        assert!((reading.battery_voltage - 13.5).abs() < 0.01);
+        assert!((reading.temperature_c - 30.0).abs() < 0.01);
+        assert!(!reading.status.utility_fail);
+        assert!(!reading.status.battery_low);
+        assert!(!reading.status.avr_active);
+        assert!(!reading.status.ups_failed);
+        assert!(reading.status.standby_type);
+        assert!(!reading.status.test_active);
+        assert!(!reading.status.shutdown_active);
+        assert!(reading.status.beeper_on);
+    }
+
+    #[test]
+    fn parses_f_rating_response() {
+        let info12 = parse_f_rating_response("#220.0 003 12.00 50.0\r").unwrap();
+        assert!((info12.rating_voltage - 220.0).abs() < 0.01);
+        assert!((info12.rating_current - 3.0).abs() < 0.01);
+        assert!((info12.battery_nominal_voltage - 12.0).abs() < 0.01);
+        assert!((info12.rating_frequency_hz - 50.0).abs() < 0.01);
+
+        let info24 = parse_f_rating_response("#230.0 005 24.00 50.0\r").unwrap();
+        assert!((info24.battery_nominal_voltage - 24.0).abs() < 0.01);
+
+        assert_eq!(
+            parse_f_rating_response("(220.0 003 12.00 50.0"),
+            Err(ParseError::MissingHeader)
+        );
+    }
+
+    #[test]
+    fn scales_raw_per_cell_voltage_before_formatting() {
+        // Fallback x6 when F\r is unavailable
+        assert!((pack_battery_voltage(2.25, None) - 13.5).abs() < 0.001);
+        assert!((pack_battery_voltage(2.26, None) - 13.56).abs() < 0.001);
+        assert_eq!(format!("{:.1} V", pack_battery_voltage(2.26, None)), "13.6 V");
+
+        // 12V nominal from F\r -> x6
+        assert!((pack_battery_voltage(2.25, Some(12.0)) - 13.5).abs() < 0.001);
+        // 24V nominal from F\r -> x12
+        assert!((pack_battery_voltage(2.25, Some(24.0)) - 27.0).abs() < 0.001);
+        // Already pack voltage (>= 4.0V) -> untouched
+        assert!((pack_battery_voltage(13.5, Some(12.0)) - 13.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn decodes_status_bits_and_classifies_states() {
+        let on_battery = parse_q1_response("(000.0 000.0 220.0 025 50.0 12.4 33.0 10001001\r").unwrap();
+        assert!(on_battery.status.utility_fail);
+        assert_eq!(
+            classify_ups_state(
+                &on_battery,
+                battery_voltage_to_percent(on_battery.battery_voltage, None),
+                None
+            ),
+            UpsState::OnBattery
+        );
+
+        let avr = parse_q1_response("(185.0 185.0 218.0 020 50.0 13.5 31.0 00101001\r").unwrap();
+        assert!(avr.status.avr_active);
+        assert_eq!(
+            classify_ups_state(&avr, battery_voltage_to_percent(avr.battery_voltage, None), None),
+            UpsState::Avr
+        );
+
+        let charging = parse_q1_response("(220.5 220.5 220.2 015 50.0 14.2 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(
+                &charging,
+                battery_voltage_to_percent(charging.battery_voltage, None),
+                None
+            ),
+            UpsState::Charging
+        );
+
+        let critical_flag = parse_q1_response("(000.0 000.0 215.0 030 50.0 11.8 35.0 11001001\r").unwrap();
+        assert!(critical_flag.status.battery_low);
+        assert_eq!(
+            classify_ups_state(
+                &critical_flag,
+                battery_voltage_to_percent(critical_flag.battery_voltage, None),
+                None
+            ),
+            UpsState::Critical
+        );
+    }
+
+    #[test]
+    fn maps_pack_and_per_cell_voltage_to_percent() {
+        assert_eq!(battery_voltage_to_percent(10.5, None), 0);
+        assert_eq!(battery_voltage_to_percent(10.8, None), 0);
+        assert_eq!(battery_voltage_to_percent(11.6, None), 20);
+        assert_eq!(battery_voltage_to_percent(12.1, None), 50);
+        assert_eq!(battery_voltage_to_percent(12.7, None), 85);
+        assert_eq!(battery_voltage_to_percent(13.5, None), 100);
+        assert_eq!(battery_voltage_to_percent(14.2, None), 100);
+
+        // Per-cell variants with fallback x6 and 24V F\r nominal
+        assert_eq!(battery_voltage_to_percent(1.80, None), 0);
+        assert_eq!(battery_voltage_to_percent(2.25, None), 100);
+        assert_eq!(battery_voltage_to_percent(2.25, Some(24.0)), 100);
+        assert_eq!(battery_voltage_to_percent(1.933, Some(24.0)), 20);
+    }
+
+    #[test]
+    fn rejects_malformed_q1_frames() {
+        assert_eq!(
+            parse_q1_response("220.0 220.0 220.0 010 50.0 13.5 30.0 00000000"),
+            Err(ParseError::MissingHeader)
+        );
+        assert_eq!(
+            parse_q1_response("(220.0 220.0 220.0"),
+            Err(ParseError::UnexpectedFieldCount(3))
+        );
+        assert!(matches!(
+            parse_q1_response("(220.0 220.0 220.0 010 50.0 13.5 30.0 00000002"),
+            Err(ParseError::InvalidStatusBits(_))
+        ));
+    }
+}
