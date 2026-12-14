@@ -33,7 +33,7 @@ const ACCENT_DISCONNECTED: Color32 = Color32::from_rgb(0x52, 0x52, 0x5B);
 
 pub const FULL_WIDTH: f32 = 380.0;
 pub const FULL_HEIGHT: f32 = 560.0;
-pub const FULL_DRAWER_HEIGHT: f32 = 752.0;
+pub const FULL_DRAWER_HEIGHT: f32 = 810.0;
 pub const MINI_WIDTH: f32 = 248.0;
 pub const MINI_HEIGHT: f32 = 56.0;
 
@@ -278,7 +278,7 @@ impl eframe::App for UpsMonitorApp {
                 } else {
                     0.0
                 };
-                let drawer_reserve = if self.drawer_open { 234.0 } else { 42.0 };
+                let drawer_reserve = if self.drawer_open { 292.0 } else { 42.0 };
                 let grid_h = 148.0;
                 let hero_h = (available_h - grid_h - drawer_reserve - banner_h - 2.0).max(180.0);
 
@@ -1450,8 +1450,9 @@ fn render_event_log(ui: &mut Ui, events: &[crate::state::EventEntry]) {
             }
             for (idx, ev) in events.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    let time_w = 54.0;
-                    let msg_w = (ui.available_width() - time_w - 18.0).max(40.0);
+                    let time_w = 56.0;
+                    let spacing = ui.spacing().item_spacing.x;
+                    let msg_w = (ui.available_width() - time_w - 10.0 - spacing * 2.0).max(40.0);
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
                     ui.painter().circle_filled(r.center(), 2.8, state_accent(ev.state));
                     ui.allocate_ui_with_layout(
