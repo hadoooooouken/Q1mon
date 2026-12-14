@@ -265,8 +265,6 @@ mod win_impl {
             }
         }
 
-        let nid_del = make_nid(hwnd);
-        unsafe { Shell_NotifyIconW(NIM_DELETE, &nid_del) };
         inner.hwnd.store(0, Ordering::Release);
     }
 
@@ -311,7 +309,11 @@ mod win_impl {
                 0
             }
             WM_DESTROY => {
-                unsafe { PostQuitMessage(0) };
+                let nid_del = make_nid(hwnd);
+                unsafe {
+                    Shell_NotifyIconW(NIM_DELETE, &nid_del);
+                    PostQuitMessage(0);
+                }
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
