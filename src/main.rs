@@ -83,6 +83,7 @@ fn main() -> eframe::Result {
                 cc.egui_ctx.clone(),
                 cmd_tx.clone(),
                 settings.auto_shutdown_enabled,
+                mock,
             );
             spawn_poller(
                 Arc::clone(&shared_state),

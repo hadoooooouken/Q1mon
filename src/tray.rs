@@ -1,6 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::mpsc;
 
 use eframe::egui::{self, ViewportCommand};
 
@@ -22,9 +21,12 @@ pub struct TrayHandle {
 struct TrayInner {
     hwnd: AtomicIsize,
     auto_shutdown: AtomicBool,
+    shutdown_active: AtomicBool,
     exit_requested: AtomicBool,
+    mock: bool,
     egui_ctx: egui::Context,
     cmd_tx: mpsc::Sender<PollerCommand>,
+    thread_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl TrayHandle {
@@ -32,13 +34,17 @@ impl TrayHandle {
         egui_ctx: egui::Context,
         cmd_tx: mpsc::Sender<PollerCommand>,
         initial_auto_shutdown: bool,
+        mock: bool,
     ) -> Self {
         let inner = Arc::new(TrayInner {
             hwnd: AtomicIsize::new(0),
             auto_shutdown: AtomicBool::new(initial_auto_shutdown),
+            shutdown_active: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            mock,
             egui_ctx,
             cmd_tx,
+            thread_handle: Mutex::new(None),
         });
 
         #[cfg(windows)]
@@ -49,6 +55,10 @@ impl TrayHandle {
 
     pub fn set_auto_shutdown_checked(&self, enabled: bool) {
         self.inner.auto_shutdown.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_shutdown_active(&self, active: bool) {
+        self.inner.shutdown_active.store(active, Ordering::Release);
     }
 
     pub fn should_exit(&self) -> bool {
@@ -79,6 +89,8 @@ impl TrayHandle {
 
 #[cfg(windows)]
 mod win_impl {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
@@ -91,16 +103,17 @@ mod win_impl {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        FindWindowW, GetCursorPos, GetMessageW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, LoadImageW,
-        MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SW_RESTORE, SetForegroundWindow, ShowWindow, TPM_BOTTOMALIGN,
-        TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu, TranslateMessage, DispatchMessageW,
-        WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
-        WS_OVERLAPPED,
+        DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, IMAGE_ICON,
+        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
+        MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_RESTORE, SetForegroundWindow,
+        ShowWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
+        TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPED,
     };
 
     use super::*;
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const TRAY_ICON_ID: u32 = 1;
     const CMD_SHOW: usize = 1001;
@@ -111,10 +124,14 @@ mod win_impl {
 
     pub fn spawn_tray_thread(inner: Arc<TrayInner>) {
         let _ = TRAY_STATE.set(Arc::clone(&inner));
-        std::thread::Builder::new()
+        let thread_inner = Arc::clone(&inner);
+        let handle = std::thread::Builder::new()
             .name("q1mon-tray".to_string())
-            .spawn(move || unsafe { run_tray_loop(inner) })
+            .spawn(move || unsafe { run_tray_loop(thread_inner) })
             .expect("failed to spawn tray thread");
+        if let Ok(mut guard) = inner.thread_handle.lock() {
+            *guard = Some(handle);
+        }
     }
 
     unsafe fn run_tray_loop(inner: Arc<TrayInner>) {
@@ -207,7 +224,7 @@ mod win_impl {
                 0
             }
             WM_CLOSE => {
-                unsafe { PostQuitMessage(0) };
+                unsafe { DestroyWindow(hwnd) };
                 0
             }
             WM_DESTROY => {
@@ -269,7 +286,13 @@ mod win_impl {
                 }
                 CMD_EXIT => {
                     state.exit_requested.store(true, Ordering::Release);
-                    let _ = state.cmd_tx.send(PollerCommand::CancelShutdown);
+                    if !state.mock && state.shutdown_active.load(Ordering::Acquire) {
+                        let _ = Command::new("shutdown")
+                            .arg("/a")
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .status();
+                        state.shutdown_active.store(false, Ordering::Release);
+                    }
                     restore_main_window(state);
                     state.egui_ctx.send_viewport_cmd(ViewportCommand::Close);
                     state.egui_ctx.request_repaint();
@@ -329,6 +352,11 @@ mod win_impl {
         let hwnd = state.hwnd.load(Ordering::Acquire) as HWND;
         if !hwnd.is_null() {
             unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        }
+        if let Ok(mut guard) = state.thread_handle.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
         }
     }
 

@@ -125,7 +125,18 @@ impl MonitorState {
     /// Remaining seconds of an active auto-shutdown countdown, if any.
     pub fn shutdown_remaining_secs(&self, now: DateTime<Local>) -> Option<i64> {
         self.shutdown_deadline
+            .filter(|deadline| *deadline > now)
             .map(|deadline| (deadline - now).num_seconds().max(0))
+    }
+
+    /// Clears an expired auto-shutdown deadline and reports whether a countdown is active.
+    pub fn refresh_shutdown_active(&mut self, now: DateTime<Local>) -> bool {
+        if let Some(deadline) = self.shutdown_deadline
+            && now >= deadline
+        {
+            self.shutdown_deadline = None;
+        }
+        self.shutdown_deadline.is_some()
     }
 
     /// Updates port name when the user selects another COM port from the top bar.
@@ -505,5 +516,24 @@ mod tests {
             }]
         );
         assert!(state.shutdown_deadline.is_none());
+    }
+
+    #[test]
+    fn expired_shutdown_deadline_clears_active_flag() {
+        let mut state = MonitorState::new("COM3");
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 21, 0, 0).unwrap();
+        state.set_auto_shutdown(true, t0);
+
+        let low_batt =
+            parse_q1_response("(000.0 000.0 218.0 025 50.0 11.5 32.0 10001001\r").unwrap();
+        state.apply_reading(low_batt, t0);
+        state.apply_reading(low_batt, t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS));
+        assert!(state.refresh_shutdown_active(t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS + 1)));
+
+        let expired_at =
+            t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS + SHUTDOWN_COUNTDOWN_SECS);
+        assert!(!state.refresh_shutdown_active(expired_at));
+        assert!(state.shutdown_deadline.is_none());
+        assert!(state.shutdown_remaining_secs(expired_at).is_none());
     }
 }

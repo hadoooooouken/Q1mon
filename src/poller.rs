@@ -230,6 +230,11 @@ fn run_serial_loop(
             ctx.request_repaint();
         }
 
+        if let Ok(mut guard) = state.lock() {
+            let active = guard.refresh_shutdown_active(Local::now());
+            tray.set_shutdown_active(active);
+        }
+
         let elapsed = tick_start.elapsed();
         if elapsed < POLL_INTERVAL {
             let remaining = POLL_INTERVAL - elapsed;
@@ -271,6 +276,7 @@ fn execute_safety_actions(actions: &[SafetyAction], tray: &TrayHandle, mock: boo
                 );
             }
             SafetyAction::TriggerShutdown { pct, pack_v } => {
+                tray.set_shutdown_active(true);
                 if !mock {
                     spawn_shutdown_cmd(&[
                         "/s",
@@ -290,6 +296,7 @@ fn execute_safety_actions(actions: &[SafetyAction], tray: &TrayHandle, mock: boo
                 );
             }
             SafetyAction::CancelShutdown { user_cancelled } => {
+                tray.set_shutdown_active(false);
                 if !mock {
                     spawn_shutdown_cmd(&["/a"]);
                 }
@@ -529,6 +536,10 @@ fn run_mock_loop(
         };
         tray.set_tooltip(&tip);
         execute_safety_actions(&actions, &tray, true);
+        if let Ok(mut guard) = state.lock() {
+            let active = guard.refresh_shutdown_active(Local::now());
+            tray.set_shutdown_active(active);
+        }
         ctx.request_repaint();
 
         tick = tick.wrapping_add(1);
