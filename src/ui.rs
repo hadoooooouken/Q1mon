@@ -1434,59 +1434,87 @@ fn render_voltage_plot(ui: &mut Ui, samples: &[VoltageSample]) {
 }
 
 fn render_event_log(ui: &mut Ui, events: &[crate::state::EventEntry]) {
-    let max_h = (ui.available_height() - 36.0).max(24.0);
-    ScrollArea::vertical()
-        .max_height(max_h)
-        .auto_shrink([false, true])
-        .stick_to_bottom(true)
+    let max_h = (ui.available_height() - 34.0 - 16.0).max(24.0);
+    Frame::NONE
+        .fill(BG_BLACK)
+        .stroke(Stroke::new(1.0, HAIRLINE))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            if events.is_empty() {
-                ui.label(
-                    RichText::new("No state transitions recorded yet.")
-                        .size(11.5)
-                        .color(TEXT_MUTED),
-                );
-                return;
-            }
-            for (idx, ev) in events.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let time_w = 56.0;
-                    let spacing = ui.spacing().item_spacing.x;
-                    let msg_w = (ui.available_width() - time_w - 10.0 - spacing * 2.0).max(40.0);
-                    let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 2.8, state_accent(ev.state));
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(msg_w, 16.0),
-                        Layout::left_to_right(Align::Center),
-                        |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&ev.message).size(12.0).color(TEXT_SECONDARY),
-                                )
-                                .truncate(),
-                            );
-                        },
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(ev.timestamp.format("%H:%M:%S").to_string())
-                                .size(11.0)
-                                .color(TEXT_MUTED)
-                                .monospace(),
-                        );
-                    });
-                });
-                if idx + 1 < events.len() {
-                    let rect = ui.allocate_space(Vec2::new(ui.available_width(), 1.0)).1;
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(rect.left(), rect.center().y),
-                            Pos2::new(rect.right(), rect.center().y),
-                        ],
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(0x1F, 0x1F, 0x23, 128)),
-                    );
-                }
-            }
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), max_h),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ScrollArea::vertical()
+                        .max_height(max_h)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if events.is_empty() {
+                                ui.label(
+                                    RichText::new("No state transitions recorded yet.")
+                                        .size(11.5)
+                                        .color(TEXT_MUTED),
+                                );
+                                return;
+                            }
+                            for (idx, ev) in events.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let time_w = 56.0;
+                                    let spacing = ui.spacing().item_spacing.x;
+                                    let msg_w = (ui.available_width() - time_w - 10.0 - spacing * 2.0)
+                                        .max(40.0);
+                                    let (r, _) =
+                                        ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                    ui.painter().circle_filled(
+                                        r.center(),
+                                        2.8,
+                                        state_accent(ev.state),
+                                    );
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(msg_w, 16.0),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&ev.message)
+                                                        .size(12.0)
+                                                        .color(TEXT_SECONDARY),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                ev.timestamp.format("%H:%M:%S").to_string(),
+                                            )
+                                            .size(11.0)
+                                            .color(TEXT_MUTED)
+                                            .monospace(),
+                                        );
+                                    });
+                                });
+                                if idx + 1 < events.len() {
+                                    let rect = ui
+                                        .allocate_space(Vec2::new(ui.available_width(), 1.0))
+                                        .1;
+                                    ui.painter().line_segment(
+                                        [
+                                            Pos2::new(rect.left(), rect.center().y),
+                                            Pos2::new(rect.right(), rect.center().y),
+                                        ],
+                                        Stroke::new(
+                                            1.0,
+                                            Color32::from_rgba_unmultiplied(0x1F, 0x1F, 0x23, 128),
+                                        ),
+                                    );
+                                }
+                            }
+                        });
+                },
+            );
         });
 }
 
