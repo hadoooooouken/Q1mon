@@ -104,6 +104,7 @@ impl UpsMonitorApp {
         let guard = self.state.lock().expect("state lock poisoned");
         let latest = guard.latest;
         let now = Local::now();
+        let include_drawer = self.drawer_open && !self.mini_mode;
         UiSnapshot {
             port_name: guard.port_name.clone(),
             available_ports: guard.available_ports.clone(),
@@ -119,8 +120,16 @@ impl UpsMonitorApp {
             last_error: guard.last_error.clone(),
             auto_shutdown_enabled: guard.auto_shutdown_enabled,
             shutdown_remaining_secs: guard.shutdown_remaining_secs(now),
-            voltage_history: guard.voltage_history.iter().cloned().collect(),
-            events: guard.events.iter().cloned().collect(),
+            voltage_history: if include_drawer {
+                guard.voltage_history.iter().cloned().collect()
+            } else {
+                Vec::new()
+            },
+            events: if include_drawer {
+                guard.events.iter().cloned().collect()
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -212,29 +221,36 @@ impl eframe::App for UpsMonitorApp {
         if ctx.input(|i| i.viewport().close_requested()) && !self.tray.should_exit() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.tray.set_window_visible(false);
         }
 
         let is_minimized = ctx.input(|i| i.viewport().minimized) == Some(true);
         if is_minimized && !self.was_minimized {
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            self.tray.set_window_visible(false);
         }
         self.was_minimized = is_minimized;
 
         let snap = self.snapshot();
+        let window_visible = self.tray.is_window_visible();
 
-        if snap.shutdown_remaining_secs.is_some() {
+        if window_visible && snap.shutdown_remaining_secs.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
 
-        // Only animate continuously during states with breathing/pulsing glow to keep idle CPU near 0%.
+        // Only animate continuously during states with breathing/pulsing glow when visible to keep hidden CPU/GPU near 0%.
         let pulse = match snap.ups_state {
             UpsState::Charging => {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                if window_visible {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
                 let t = ctx.input(|i| i.time) as f32;
                 0.5 + 0.5 * (t * 2.1).sin()
             }
             UpsState::Critical => {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                if window_visible {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
                 let t = ctx.input(|i| i.time) as f32;
                 0.5 + 0.5 * (t * 4.0).sin()
             }
@@ -1361,14 +1377,23 @@ fn render_voltage_plot(ui: &mut Ui, samples: &[VoltageSample]) {
                 )
             };
 
-            let input_pts: Vec<Pos2> = samples
-                .iter()
-                .map(|s| to_pos(s.timestamp.timestamp(), s.input_voltage))
-                .collect();
-            let output_pts: Vec<Pos2> = samples
-                .iter()
-                .map(|s| to_pos(s.timestamp.timestamp(), s.output_voltage))
-                .collect();
+            let buckets = (inner.width().round() as usize).clamp(64, 512);
+            let input_pts = downsample_minmax(
+                samples,
+                t_start,
+                t_span,
+                buckets,
+                |s| s.input_voltage,
+                to_pos,
+            );
+            let output_pts = downsample_minmax(
+                samples,
+                t_start,
+                t_span,
+                buckets,
+                |s| s.output_voltage,
+                to_pos,
+            );
 
             painter.add(egui::Shape::line(input_pts, Stroke::new(1.6, ACCENT_AVR)));
             painter.add(egui::Shape::line(
@@ -1430,10 +1455,97 @@ fn render_event_log(ui: &mut Ui, events: &[crate::state::EventEntry]) {
         });
 }
 
+fn downsample_minmax(
+    samples: &[VoltageSample],
+    t_start: f64,
+    t_span: f64,
+    buckets: usize,
+    extract: impl Fn(&VoltageSample) -> f32,
+    to_pos: impl Fn(i64, f32) -> Pos2,
+) -> Vec<Pos2> {
+    if buckets < 2 || samples.len() <= buckets * 2 {
+        return samples
+            .iter()
+            .map(|s| to_pos(s.timestamp.timestamp(), extract(s)))
+            .collect();
+    }
+    let mut per_bucket: Vec<Option<(usize, f32, usize, f32)>> = vec![None; buckets];
+    for (idx, s) in samples.iter().enumerate() {
+        let t = s.timestamp.timestamp() as f64;
+        let b = ((((t - t_start) / t_span).clamp(0.0, 1.0) * (buckets - 1) as f64) as usize)
+            .min(buckets - 1);
+        let v = extract(s);
+        per_bucket[b] = match per_bucket[b] {
+            None => Some((idx, v, idx, v)),
+            Some((min_i, min_v, max_i, max_v)) => Some((
+                if v < min_v { idx } else { min_i },
+                min_v.min(v),
+                if v > max_v { idx } else { max_i },
+                max_v.max(v),
+            )),
+        };
+    }
+    let mut out = Vec::with_capacity(buckets * 2);
+    for (min_i, min_v, max_i, max_v) in per_bucket.into_iter().flatten() {
+        if min_i == max_i {
+            out.push(to_pos(samples[min_i].timestamp.timestamp(), min_v));
+        } else if min_i < max_i {
+            out.push(to_pos(samples[min_i].timestamp.timestamp(), min_v));
+            out.push(to_pos(samples[max_i].timestamp.timestamp(), max_v));
+        } else {
+            out.push(to_pos(samples[max_i].timestamp.timestamp(), max_v));
+            out.push(to_pos(samples[min_i].timestamp.timestamp(), min_v));
+        }
+    }
+    out
+}
+
 fn truncate_mid(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {
         return s.to_string();
     }
     let prefix: String = s.chars().take(max_chars.saturating_sub(3)).collect();
     format!("{prefix}...")
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn downsample_minmax_preserves_spikes_and_bounds_points() {
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 0, 0, 0).unwrap();
+        let mut samples = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            let v = if i == 250 {
+                180.0
+            } else if i == 251 {
+                245.0
+            } else {
+                220.0
+            };
+            samples.push(VoltageSample {
+                timestamp: t0 + chrono::Duration::seconds(i * 5),
+                input_voltage: v,
+                output_voltage: 220.0,
+            });
+        }
+
+        let t_start = samples.first().unwrap().timestamp.timestamp() as f64;
+        let t_end = samples.last().unwrap().timestamp.timestamp() as f64;
+        let pts = downsample_minmax(
+            &samples,
+            t_start,
+            t_end - t_start,
+            100,
+            |s| s.input_voltage,
+            |ts, v| Pos2::new((ts as f64 - t_start) as f32, v),
+        );
+
+        assert!(pts.len() <= 200);
+        assert!(pts.iter().any(|p| (p.y - 180.0).abs() < 0.01));
+        assert!(pts.iter().any(|p| (p.y - 245.0).abs() < 0.01));
+    }
 }

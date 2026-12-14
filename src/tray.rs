@@ -24,6 +24,7 @@ struct TrayInner {
     auto_shutdown: AtomicBool,
     shutdown_active: AtomicBool,
     exit_requested: AtomicBool,
+    window_visible: AtomicBool,
     mock: bool,
     egui_ctx: egui::Context,
     cmd_tx: mpsc::Sender<PollerCommand>,
@@ -43,6 +44,7 @@ impl TrayHandle {
             auto_shutdown: AtomicBool::new(initial_auto_shutdown),
             shutdown_active: AtomicBool::new(false),
             exit_requested: AtomicBool::new(false),
+            window_visible: AtomicBool::new(true),
             mock,
             egui_ctx,
             cmd_tx,
@@ -65,6 +67,14 @@ impl TrayHandle {
 
     pub fn should_exit(&self) -> bool {
         self.inner.exit_requested.load(Ordering::Acquire)
+    }
+
+    pub fn is_window_visible(&self) -> bool {
+        self.inner.window_visible.load(Ordering::Acquire)
+    }
+
+    pub fn set_window_visible(&self, visible: bool) {
+        self.inner.window_visible.store(visible, Ordering::Release);
     }
 
     pub fn notify(&self, title: &str, body: &str, kind: NotifyKind) {
@@ -409,6 +419,7 @@ mod win_impl {
     }
 
     fn restore_main_window(state: &TrayInner) {
+        state.window_visible.store(true, Ordering::Release);
         // Wake Win32 HWND directly in case winit stopped delivering redraws while hidden
         let tray_hwnd = state.hwnd.load(Ordering::Acquire) as HWND;
         let mut main_hwnd = state.main_hwnd.load(Ordering::Acquire) as HWND;
