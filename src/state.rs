@@ -130,10 +130,11 @@ impl MonitorState {
             .map(|deadline| (deadline - now).num_seconds().max(0))
     }
 
-    /// Clears an expired auto-shutdown deadline and reports whether a countdown is active.
+    /// Clears an expired auto-shutdown deadline (after a 3s grace period) and reports whether
+    /// a countdown is active.
     pub fn refresh_shutdown_active(&mut self, now: DateTime<Local>) -> bool {
         if let Some(deadline) = self.shutdown_deadline
-            && now >= deadline
+            && now >= deadline + Duration::seconds(3)
         {
             self.shutdown_deadline = None;
         }
@@ -229,6 +230,12 @@ impl MonitorState {
         now: DateTime<Local>,
     ) -> Vec<SafetyAction> {
         let mut actions = Vec::new();
+
+        if let Some(deadline) = self.shutdown_deadline
+            && now >= deadline + Duration::seconds(3)
+        {
+            self.shutdown_deadline = None;
+        }
 
         if reading.status.utility_fail {
             let outage_start = *self.outage_since.get_or_insert(now);
@@ -537,10 +544,15 @@ mod tests {
         assert!(state.refresh_shutdown_active(t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS + 1)));
 
         let expired_at =
-            t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS + SHUTDOWN_COUNTDOWN_SECS);
+            t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS + SHUTDOWN_COUNTDOWN_SECS + 3);
         assert!(!state.refresh_shutdown_active(expired_at));
         assert!(state.shutdown_deadline.is_none());
         assert!(state.shutdown_remaining_secs(expired_at).is_none());
+
+        // Subsequent low-battery readings during the same outage must not re-trigger shutdown
+        let after_expiry = state.apply_reading(low_batt, expired_at + Duration::seconds(1));
+        assert!(!after_expiry.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
+        assert!(state.shutdown_deadline.is_none());
     }
 
     #[test]

@@ -56,6 +56,7 @@ struct UiSnapshot {
     load_percent: Option<u8>,
     frequency_hz: Option<f32>,
     temperature_c: Option<f32>,
+    utility_fail: bool,
     last_error: Option<String>,
     auto_shutdown_enabled: bool,
     shutdown_remaining_secs: Option<i64>,
@@ -117,6 +118,7 @@ impl UpsMonitorApp {
             load_percent: latest.map(|r| r.load_percent),
             frequency_hz: latest.map(|r| r.frequency_hz),
             temperature_c: latest.and_then(|r| r.temperature_c),
+            utility_fail: latest.is_some_and(|r| r.status.utility_fail),
             last_error: guard.last_error.clone(),
             auto_shutdown_enabled: guard.auto_shutdown_enabled,
             shutdown_remaining_secs: guard.shutdown_remaining_secs(now),
@@ -1229,7 +1231,7 @@ fn render_metric_grid(ui: &mut Ui, snap: &UiSnapshot) {
         );
         let sync_label = if !snap.connected {
             "Offline"
-        } else if matches!(snap.ups_state, UpsState::OnBattery | UpsState::Critical) {
+        } else if snap.utility_fail {
             "Inverter"
         } else {
             "Line Sync"
@@ -1428,10 +1430,22 @@ fn render_event_log(ui: &mut Ui, events: &[crate::state::EventEntry]) {
             }
             for (idx, ev) in events.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    let dot_color = state_accent(ev.state);
+                    let time_w = 54.0;
+                    let msg_w = (ui.available_width() - time_w - 18.0).max(40.0);
                     let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 2.8, dot_color);
-                    ui.label(RichText::new(&ev.message).size(12.0).color(TEXT_SECONDARY));
+                    ui.painter().circle_filled(r.center(), 2.8, state_accent(ev.state));
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(msg_w, 16.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&ev.message).size(12.0).color(TEXT_SECONDARY),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(ev.timestamp.format("%H:%M:%S").to_string())
