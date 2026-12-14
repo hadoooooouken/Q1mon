@@ -110,17 +110,16 @@ fn handle_command(
             pctx.ctx.request_repaint();
         }
         PollerCommand::SetAutoShutdown(enabled) => {
-            let (actions, port_name) = {
+            let actions = {
                 let mut guard = pctx.state.lock().expect("state lock poisoned");
-                let actions = guard.set_auto_shutdown(enabled, Local::now());
-                (actions, guard.port_name.clone())
+                guard.set_auto_shutdown(enabled, Local::now())
             };
             pctx.tray.set_auto_shutdown_checked(enabled);
-            AppSettings {
-                port: port_name,
-                auto_shutdown_enabled: enabled,
+            if !pctx.mock {
+                let mut settings = AppSettings::load();
+                settings.auto_shutdown_enabled = enabled;
+                settings.save();
             }
-            .save();
             execute_safety_actions(&actions, pctx.tray, pctx.mock);
             pctx.ctx.request_repaint();
         }
