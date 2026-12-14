@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use chrono::{DateTime, Duration, Local};
 
 use crate::protocol::{
-    Q1Reading, UpsState, battery_voltage_to_percent, classify_ups_state,
-    infer_nominal_pack_voltage, pack_battery_voltage,
+    Q1Reading, UpsState, classify_ups_state, estimate_battery_percent, infer_nominal_pack_voltage,
+    pack_battery_voltage,
 };
 
 const HISTORY_WINDOW_SECS: i64 = 24 * 60 * 60;
@@ -174,7 +174,12 @@ impl MonitorState {
         }
 
         let pack_v = pack_battery_voltage(reading.battery_voltage, self.nominal_battery_voltage);
-        let pct = battery_voltage_to_percent(reading.battery_voltage, self.nominal_battery_voltage);
+        let pct = estimate_battery_percent(
+            reading.battery_voltage,
+            self.nominal_battery_voltage,
+            reading.status.utility_fail,
+            reading.load_percent,
+        );
         let prev_state = self.ups_state;
         let next_state =
             classify_ups_state(&reading, pct, self.nominal_battery_voltage, prev_state);

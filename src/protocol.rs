@@ -249,27 +249,16 @@ pub fn infer_nominal_pack_voltage(raw_voltage: f32) -> Option<f32> {
     })
 }
 
-/// Maps 12V-equivalent lead-acid AGM battery voltage to `0..=100`% via a piecewise-linear curve.
-/// Handles both pack voltage (`10.8V..13.4V`) and per-cell voltage (`1.80V..2.23V`),
-/// as well as 24V/48V packs when `nominal_battery_v` is known from `F\r` or inferred.
-pub fn battery_voltage_to_percent(raw_voltage: f32, nominal_battery_v: Option<f32>) -> u8 {
-    let v = normalize_to_12v_equivalent(raw_voltage, nominal_battery_v);
-    if v <= 10.80 {
-        return 0;
+fn interpolate_curve(v: f32, curve: &[(f32, f32)]) -> u8 {
+    if v <= curve[0].0 {
+        return curve[0].1 as u8;
     }
-    if v >= 13.40 {
-        return 100;
+    let last = curve[curve.len() - 1];
+    if v >= last.0 {
+        return last.1 as u8;
     }
 
-    const CURVE: [(f32, f32); 5] = [
-        (10.80, 0.0),
-        (11.60, 20.0),
-        (12.10, 50.0),
-        (12.70, 85.0),
-        (13.40, 100.0),
-    ];
-
-    for pair in CURVE.windows(2) {
+    for pair in curve.windows(2) {
         let (v0, p0) = pair[0];
         let (v1, p1) = pair[1];
         if v <= v1 {
@@ -279,6 +268,48 @@ pub fn battery_voltage_to_percent(raw_voltage: f32, nominal_battery_v: Option<f3
     }
 
     100
+}
+
+/// Maps 12V-equivalent lead-acid AGM voltage to `0..=100`%, using separate curves for
+/// AC/float operation and under-load inverter discharge.
+pub fn estimate_battery_percent(
+    raw_voltage: f32,
+    nominal_battery_v: Option<f32>,
+    on_battery: bool,
+    load_percent: u8,
+) -> u8 {
+    const CURVE_ONLINE: [(f32, f32); 5] = [
+        (10.80, 0.0),
+        (11.60, 20.0),
+        (12.10, 50.0),
+        (12.70, 85.0),
+        (13.40, 100.0),
+    ];
+    const CURVE_ON_BATTERY: [(f32, f32); 5] = [
+        (10.80, 0.0),
+        (11.50, 20.0),
+        (11.90, 50.0),
+        (12.25, 85.0),
+        (12.55, 100.0),
+    ];
+
+    let mut v = normalize_to_12v_equivalent(raw_voltage, nominal_battery_v);
+    if on_battery {
+        // Compensate load-induced voltage sag in the upper/mid range, fading to 0
+        // near cutoff (<= 11.40V) so heavy load never masks critical/shutdown triggers.
+        let taper = ((v - 11.40) / 0.80).clamp(0.0, 1.0);
+        let load_comp = (f32::from(load_percent) * 0.004).min(0.25) * taper;
+        v += load_comp;
+        interpolate_curve(v, &CURVE_ON_BATTERY)
+    } else {
+        interpolate_curve(v, &CURVE_ONLINE)
+    }
+}
+
+/// Convenience wrapper for AC/online readings (keeps existing callers and tests intact).
+#[cfg(test)]
+pub fn battery_voltage_to_percent(raw_voltage: f32, nominal_battery_v: Option<f32>) -> u8 {
+    estimate_battery_percent(raw_voltage, nominal_battery_v, false, 0)
 }
 
 /// Derives the UI state from a live `Q1` reading, computed battery percentage, nominal pack voltage,
@@ -300,12 +331,15 @@ pub fn classify_ups_state(
     }
 
     let eq_12v = normalize_to_12v_equivalent(reading.battery_voltage, nominal_battery_v);
-    let is_charging = if prev_state == UpsState::Charging {
-        // Exit Charging only after voltage drops toward float and charge reaches >= 96%
-        eq_12v >= 13.85 || battery_percent < 96
-    } else {
-        // Enter Charging on clear bulk/absorption (>14.0V) or noticeable discharge (<92%)
-        eq_12v >= 14.00 || battery_percent < 92
+    let is_charging = match prev_state {
+        UpsState::Charging | UpsState::OnBattery | UpsState::Critical => {
+            // Stay in (or enter) Charging after an outage until voltage reaches float (>= 99%)
+            eq_12v >= 13.85 || battery_percent < 99
+        }
+        _ => {
+            // From Online/AVR/Disconnected enter Charging only on bulk/absorption or clear discharge
+            eq_12v >= 14.00 || battery_percent < 92
+        }
     };
     if is_charging {
         return UpsState::Charging;
@@ -485,10 +519,50 @@ mod tests {
             UpsState::Charging
         );
 
-        // Drops to 13.6V float with >=96% -> exits Charging to Online
+        // Drops to 13.6V float with >=99% -> exits Charging to Online
         let float_13_6 = parse_q1_response("(220.0 220.0 220.0 015 50.0 13.6 30.0 00001001\r").unwrap();
         assert_eq!(
             classify_ups_state(&float_13_6, 100, None, UpsState::Charging),
+            UpsState::Online
+        );
+    }
+
+    #[test]
+    fn on_battery_curve_accounts_for_load_without_masking_low_cutoff() {
+        // Healthy battery right after disconnect: 12.4V @ 21% load should stay near full (~97%)
+        let fresh_sag = estimate_battery_percent(12.4, Some(12.0), true, 21);
+        assert!((94..=99).contains(&fresh_sag), "got {fresh_sag}%");
+
+        // Heavy load near cutoff must NOT inflate percentage above shutdown threshold
+        let heavy_low = estimate_battery_percent(11.3, Some(12.0), true, 80);
+        assert!(heavy_low <= 20, "got {heavy_low}%");
+
+        // Moderate load at 11.5V still trips <=25% auto-shutdown
+        let low_25 = estimate_battery_percent(11.5, Some(12.0), true, 25);
+        assert!(low_25 <= 25, "got {low_25}%");
+    }
+
+    #[test]
+    fn post_outage_stays_charging_until_float() {
+        let recovering =
+            parse_q1_response("(222.6 222.6 222.2 015 50.0 13.3 30.0 00001001\r").unwrap();
+        let pct = estimate_battery_percent(recovering.battery_voltage, Some(12.0), false, 15);
+        assert!(pct < 99);
+        assert_eq!(
+            classify_ups_state(&recovering, pct, Some(12.0), UpsState::OnBattery),
+            UpsState::Charging
+        );
+        assert_eq!(
+            classify_ups_state(&recovering, pct, Some(12.0), UpsState::Charging),
+            UpsState::Charging
+        );
+
+        let full_float =
+            parse_q1_response("(222.6 222.6 222.2 015 50.0 13.5 30.0 00001001\r").unwrap();
+        let pct_full = estimate_battery_percent(full_float.battery_voltage, Some(12.0), false, 15);
+        assert_eq!(pct_full, 100);
+        assert_eq!(
+            classify_ups_state(&full_float, pct_full, Some(12.0), UpsState::Charging),
             UpsState::Online
         );
     }
