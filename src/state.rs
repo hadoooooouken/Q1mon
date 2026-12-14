@@ -153,7 +153,11 @@ impl MonitorState {
         self.nominal_battery_voltage = None;
         self.battery_pack_voltage = None;
         self.outage_since = None;
+        self.outage_notified = false;
         self.critical_since = None;
+        self.critical_notified = false;
+        self.shutdown_triggered_this_outage = false;
+        self.last_low_battery_alert = false;
         self.last_error = Some(format!("Switching to {port_name}..."));
         self.push_event(
             now,
@@ -609,5 +613,47 @@ mod tests {
         // Switching to a different COM port must reset nominal_battery_voltage
         state.set_port("COM5".to_string(), t0 + Duration::seconds(9));
         assert_eq!(state.nominal_battery_voltage, None);
+    }
+
+    #[test]
+    fn set_port_resets_outage_and_alert_flags() {
+        let mut state = MonitorState::new("COM3");
+        state.auto_shutdown_enabled = true;
+        let t0 = Local.with_ymd_and_hms(2026, 12, 14, 21, 0, 0).unwrap();
+
+        let low_batt =
+            parse_q1_response("(000.0 000.0 220.0 025 50.0 11.4 30.0 10101001\r").unwrap();
+        state.apply_reading(low_batt, t0);
+        let actions = state.apply_reading(low_batt, t0 + Duration::seconds(OUTAGE_NOTIFY_DEBOUNCE_SECS));
+        assert!(actions.iter().any(|a| matches!(a, SafetyAction::NotifyOutage { .. })));
+        let actions = state.apply_reading(low_batt, t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS));
+        assert!(actions.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
+
+        // Cancel shutdown manually so shutdown_deadline is None while shutdown_triggered_this_outage is true
+        state.cancel_shutdown_manual(t0 + Duration::seconds(SHUTDOWN_DEBOUNCE_SECS + 1));
+        assert!(state.outage_notified);
+        assert!(state.shutdown_triggered_this_outage);
+        assert!(state.last_low_battery_alert);
+
+        // Switch port while outage flags were active
+        state.set_port("COM4".to_string(), t0 + Duration::seconds(10));
+        assert!(!state.outage_notified);
+        assert!(!state.critical_notified);
+        assert!(!state.shutdown_triggered_this_outage);
+        assert!(!state.last_low_battery_alert);
+
+        // Online reading on the new port must NOT fire a false NotifyRestored
+        let online =
+            parse_q1_response("(220.0 220.0 220.0 020 50.0 13.5 30.0 00001001\r").unwrap();
+        let after_switch = state.apply_reading(online, t0 + Duration::seconds(11));
+        assert!(!after_switch.iter().any(|a| matches!(a, SafetyAction::NotifyRestored { .. })));
+
+        // A new outage on COM4 must still be able to trigger auto-shutdown
+        state.apply_reading(low_batt, t0 + Duration::seconds(20));
+        let retrigger = state.apply_reading(
+            low_batt,
+            t0 + Duration::seconds(20 + SHUTDOWN_DEBOUNCE_SECS),
+        );
+        assert!(retrigger.iter().any(|a| matches!(a, SafetyAction::TriggerShutdown { .. })));
     }
 }
