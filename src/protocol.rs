@@ -330,6 +330,19 @@ pub fn classify_ups_state(
         return UpsState::Avr;
     }
 
+    // Fallback AVR detection for UPS firmware that switches Boost/Buck taps without setting b5.
+    if reading.input_voltage >= 100.0 {
+        let v_diff = (reading.output_voltage - reading.input_voltage).abs();
+        let avr_threshold = if prev_state == UpsState::Avr {
+            12.0
+        } else {
+            15.0
+        };
+        if v_diff >= avr_threshold {
+            return UpsState::Avr;
+        }
+    }
+
     let eq_12v = normalize_to_12v_equivalent(reading.battery_voltage, nominal_battery_v);
     let is_charging = match prev_state {
         UpsState::Charging | UpsState::OnBattery | UpsState::Critical => {
@@ -588,5 +601,51 @@ mod tests {
         assert!(!nominal_matches_pack_reading(27.2, 12.0)); // 12V F\r with 24V pack Q1
         assert!(!nominal_matches_pack_reading(13.6, 0.0));
         assert!(!nominal_matches_pack_reading(f32::NAN, 12.0));
+    }
+
+    #[test]
+    fn fallback_avr_by_voltage_differential() {
+        // Normal utility line (220V in, 220V out) -> Online
+        let normal = parse_q1_response("(220.0 220.0 220.0 015 50.0 13.6 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(&normal, 100, None, UpsState::Online),
+            UpsState::Online
+        );
+
+        // AVR Boost (190V in, 245V out, diff 55V, b5=0) -> Avr
+        let avr_boost =
+            parse_q1_response("(190.0 220.0 245.0 015 50.0 13.6 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(&avr_boost, 100, None, UpsState::Online),
+            UpsState::Avr
+        );
+
+        // AVR Buck (255V in, 220V out, diff 35V, b5=0) -> Avr
+        let avr_buck =
+            parse_q1_response("(255.0 220.0 220.0 015 50.0 13.6 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(&avr_buck, 100, None, UpsState::Online),
+            UpsState::Avr
+        );
+
+        // Hysteresis: diff = 13V holds Avr when already in Avr, but does not enter from Online
+        let borderline =
+            parse_q1_response("(210.0 220.0 223.0 015 50.0 13.6 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(&borderline, 100, None, UpsState::Avr),
+            UpsState::Avr
+        );
+        assert_eq!(
+            classify_ups_state(&borderline, 100, None, UpsState::Online),
+            UpsState::Online
+        );
+
+        // Input below 100V without utility_fail bit should not falsely trigger fallback AVR
+        let low_line =
+            parse_q1_response("(050.0 220.0 220.0 015 50.0 13.6 30.0 00001001\r").unwrap();
+        assert_eq!(
+            classify_ups_state(&low_line, 100, None, UpsState::Online),
+            UpsState::Online
+        );
     }
 }
